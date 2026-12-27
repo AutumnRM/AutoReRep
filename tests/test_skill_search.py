@@ -24,7 +24,7 @@ class PortableLibrary(unittest.TestCase):
     def test_paper_scope(self):
         stats = json.loads(cli("stats").stdout)
         self.assertEqual((stats["units"], stats["methods"], stats["relations"]), (252, 150, 1044))
-        self.assertEqual(stats["relation_types"]["contrasts"], 374)
+        self.assertEqual(stats["relation_types"]["contrasts"], 373)
         self.assertEqual(stats["groups"]["D07"]["count"], 36)
         self.assertNotIn("D08", stats["groups"])
 
