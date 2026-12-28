@@ -39,6 +39,22 @@ class PortableLibrary(unittest.TestCase):
             body = (SKILL / "knowledge/AutoReRep-252" / hit["path"]).read_text(encoding="utf-8")
             self.assertIn(hit["excerpt"], body.splitlines()[hit["line"] - 1])
 
+    def test_search_ignores_chunk_markers_and_preserves_source_lines(self):
+        for query in ("RAG", "transfer"):
+            with self.subTest(query=query):
+                hits = json.loads(cli("search", query, "--limit", "500").stdout)["results"]
+                self.assertTrue(any("excerpt" in hit for hit in hits))
+                for hit in hits:
+                    if "excerpt" not in hit:
+                        title = f"{hit['title']} {hit['zh']} {hit.get('topic', '')}"
+                        self.assertIn(query.lower(), title.lower())
+                        continue
+                    self.assertNotIn("<!-- rag-chunk:", hit["excerpt"])
+                    self.assertIn(query.lower(), hit["excerpt"].lower())
+                    card = SKILL / "knowledge/AutoReRep-252" / hit["path"]
+                    line = card.read_text(encoding="utf-8-sig").splitlines()[hit["line"] - 1]
+                    self.assertIn(hit["excerpt"], line)
+
     def test_contrast_is_bidirectional_and_traceable(self):
         for key, neighbor in (("P-D01-012", "M-F06-003"), ("M-F06-003", "U-D01-012")):
             links = json.loads(cli("links", key, "--relation", "contrasts", "--limit", "100").stdout)
