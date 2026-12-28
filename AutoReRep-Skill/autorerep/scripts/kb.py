@@ -178,6 +178,8 @@ def search(kb, query, kind, group):
         total += 1
         title = f"{card['title']} {card['zh']} {card.get('topic', '')}".lower()
         text = kb.paths[key].read_text(encoding="utf-8-sig")
+        # Keep the newlines so excerpts still point to the original card lines.
+        text = re.sub(r"<!--[ \t]*rag-chunk:.*?-->", "", text)
         first = HEADING.search(text)
         start = first.start() if first else 0
         body = text[start:].partition("\n## 参考文献")[0].lower()
