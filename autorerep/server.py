@@ -11,13 +11,14 @@ from urllib.parse import urlsplit
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from . import __version__, run_api
-from .advisor import check_model
+from .advisor import check_model, list_models
 from .companions import catalog
 from .experiments import kmnist_available
+from .llm import ProtocolName, ProviderName
 from .local import ROOT, Workspace
 from .run_api import Title
 from .run_views import autonomous, display, load_run, summary
@@ -37,12 +38,45 @@ __all__ = [
 ]
 
 
+class SavedModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    provider: ProviderName
+    protocol: ProtocolName
+    base_url: str = Field(default="", max_length=300)
+    model: str = Field(pattern=r"^[a-zA-Z0-9._:/@+-]{1,140}$")
+    label: str | None = Field(default=None, max_length=80)
+
+    @field_validator("base_url")
+    @classmethod
+    def valid_saved_base_url(cls, value: str) -> str:
+        if not value:
+            return ""
+        parts = urlsplit(value)
+        if parts.scheme not in ("http", "https") or not parts.netloc:
+            raise ValueError("base_url must be a valid http(s) URL")
+        return value.rstrip("/")
+
+
 class Settings(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     kb_path: str | None = None
     mode: Literal["auto", "offline", "model"] | None = None
+    provider: ProviderName | None = None
+    protocol: ProtocolName | None = None
+    base_url: str | None = Field(default=None, max_length=300)
     api_key: str | None = Field(default=None, repr=False)
-    model: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9._-]{1,90}$")
+    model: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9._:/@+-]{1,140}$")
+    saved_models: list[SavedModel] | None = Field(default=None, max_length=30)
+
+    @field_validator("base_url")
+    @classmethod
+    def valid_base_url(cls, value: str | None) -> str | None:
+        if value is None or value == "":
+            return value
+        parts = urlsplit(value)
+        if parts.scheme not in ("http", "https") or not parts.netloc:
+            raise ValueError("base_url must be a valid http(s) URL")
+        return value.rstrip("/")
 
 
 def create_app(workspace=None):
@@ -150,6 +184,8 @@ def _register_settings(app, ws, jobs):
     def status():
         return dict(
             model=ws.config["model"],
+            provider=ws.config.get("provider"),
+            protocol=ws.config.get("protocol"),
             connected=bool(ws.key),
             kb=jobs.kb.stats(),
             version=__version__,
@@ -188,10 +224,50 @@ def _register_settings(app, ws, jobs):
     def settings():
         return ws.describe()
 
+    @app.post("/api/settings/models")
+    def models(data: Settings):
+        ep = ws.endpoint(
+            data.model or ws.config["model"],
+            provider=data.provider,
+            protocol=data.protocol,
+            base_url=data.base_url,
+        )
+        key = data.api_key or ws.key_for(
+            ep.model,
+            provider=ep.provider,
+            protocol=ep.protocol,
+            base_url=ep.base_url,
+        )
+        return list_models(
+            key,
+            provider=ep.provider,
+            protocol=ep.protocol,
+            base_url=ep.base_url,
+            model=ep.model,
+        )
+
     @app.post("/api/settings/check")
     def check(data: Settings):
         model = data.model or ws.config["model"]
-        return check_model(data.api_key or ws.key_for(model), model)
+        ep = ws.endpoint(
+            model,
+            provider=data.provider,
+            protocol=data.protocol,
+            base_url=data.base_url,
+        )
+        key = data.api_key or ws.key_for(
+            ep.model,
+            provider=ep.provider,
+            protocol=ep.protocol,
+            base_url=ep.base_url,
+        )
+        return check_model(
+            key,
+            ep.model,
+            provider=ep.provider,
+            protocol=ep.protocol,
+            base_url=ep.base_url,
+        )
 
     @app.put("/api/settings")
     def update(data: Settings):

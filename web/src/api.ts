@@ -3,6 +3,8 @@ import type {Research, ResearchMode, RunOptions} from './lab/research'
 import {t,ui} from './i18n'
 export type Dataset = 'kmnist' | OpenDataset
 export type Mode = 'offline' | 'auto' | 'model'
+export type Provider = 'deepseek' | 'openai' | 'custom'
+export type Protocol = 'openai_chat' | 'openai_responses' | 'anthropic_messages' | 'google_gemini'
 export type Strategy = 'auto' | 'channel' | 'subspace'
 export type RunStatus = 'queued' | 'running' | 'completed' | 'paused' | 'failed'
 export type Objective = 'explore' | 'compress' | 'focused'
@@ -153,12 +155,26 @@ export interface Status {
   notice?:string
   connected: boolean
   model: string
+  provider?: Provider
+  protocol?: Protocol
   kb: Stats
   datasets: {id: Dataset,title: string,available:boolean,description:string}[]
   version: string
 }
+export interface SavedModel {
+  provider: Provider
+  protocol: Protocol
+  base_url: string
+  model: string
+  label?: string
+}
 export interface Settings {
   connected: boolean
+  provider?: Provider
+  protocol?: Protocol
+  base_url?: string
+  presets?: Record<string, {provider:Provider,protocol:Protocol,base_url:string,default_model:string}>
+  saved_models?: SavedModel[]
   model: string
   mode: Mode
   kb_path: string
@@ -239,9 +255,27 @@ export const api = {
   archive:(id:string,archived:boolean)=>request<void>('runs/'+encodeURIComponent(id),'PATCH',{archived}),
   remove: (id:string) => request<void>('runs/' + encodeURIComponent(id),'DELETE'),
   settings: (signal?:AbortSignal) => get<Settings>('settings',signal),
-  checkSettings: (model:string,apiKey:string) => request<{ok:boolean,message:string}>('settings/check','POST',{
-    model:model.trim(),...(apiKey.trim()?{api_key:apiKey.trim()}:{})
-  }),
+  fetchModels: (payload:{model?:string,api_key?:string,provider?:Provider,protocol?:Protocol,base_url?:string}) =>
+    request<{ok:boolean,models:string[],message:string}>('settings/models','POST',{
+      ...(payload.model?.trim()?{model:payload.model.trim()}:{}),
+      ...(payload.provider?{provider:payload.provider}:{}),
+      ...(payload.protocol?{protocol:payload.protocol}:{}),
+      ...(payload.base_url!==undefined?{base_url:payload.base_url.trim()}:{}),
+      ...(payload.api_key?.trim()?{api_key:payload.api_key.trim()}:{})
+    }),
+  checkSettings: (
+    modelOrPayload:string|{model:string,api_key?:string,provider?:Provider,protocol?:Protocol,base_url?:string},
+    apiKey=''
+  ) => {
+    const payload=typeof modelOrPayload==='string'?{model:modelOrPayload,api_key:apiKey}:modelOrPayload
+    return request<{ok:boolean,message:string}>('settings/check','POST',{
+      model:payload.model.trim(),
+      ...(payload.provider?{provider:payload.provider}:{}),
+      ...(payload.protocol?{protocol:payload.protocol}:{}),
+      ...(payload.base_url!==undefined?{base_url:payload.base_url.trim()}:{}),
+      ...(payload.api_key?.trim()?{api_key:payload.api_key.trim()}:{})
+    })
+  },
   updateSettings: (data:Partial<Settings> & {api_key?:string}) => request<Settings>('settings','PUT',data),
   match:(query:string)=>request<Hit[]>('knowledge/match?'+new URLSearchParams({q:query})),
   reindex: () => request<Network>('knowledge/reindex','POST'),

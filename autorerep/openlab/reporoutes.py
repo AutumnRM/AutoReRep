@@ -386,7 +386,7 @@ def router(ws, jobs):
     @api.post("/runs/{rid}/verify-implementation")
     def verify(rid: str):
         """Add the same source check to an already scored study, without executing it."""
-        from ..advisor import model_client
+        from ..advisor import model_client, open_model_client
         from .implementation_review import review
 
         with jobs.lock:
@@ -398,14 +398,24 @@ def router(ws, jobs):
                 return visible(s)
             if rid in jobs.active:
                 raise HTTPException(409, "A review is already in progress.")
-            key = ws.key_for(s["model"])
+            ep = ws.endpoint(s["model"])
+            key = ws.key_for(
+                ep.model,
+                provider=ep.provider,
+                protocol=ep.protocol,
+                base_url=ep.base_url,
+            )
             if not key:
                 raise HTTPException(422, "Model credentials are unavailable.")
             pause = Event()
             jobs.active[rid] = pause
         try:
             agent = ProjectAgent(
-                ws, jobs.kb, s, pause, client=model_client(key, s["model"])
+                ws,
+                jobs.kb,
+                s,
+                pause,
+                client=open_model_client(model_client, key, ep),
             )
             review(agent)
             ws.save(s)

@@ -72,6 +72,17 @@ export function sourceGroups(sources:TaskStudy['sources']=[]) {
 export function modelName(value:string){
  return value==='gpt-6.3-astra'?'OpenAI · Astra 6.3':value
 }
-export function provider(value:string){
- return value.trim().startsWith('deepseek-')?'DeepSeek':'OpenAI'
+export function provider(value:string, explicit?:string, protocol?:string){
+ if(explicit==='deepseek')return 'DeepSeek'
+ if(explicit==='openai')return 'OpenAI'
+ if(explicit==='custom'){
+  if(protocol==='anthropic_messages')return 'Anthropic'
+  if(protocol==='google_gemini')return 'Google Gemini'
+  return 'Custom'
+ }
+ const clean=value.trim().toLowerCase()
+ if(clean.startsWith('deepseek-'))return 'DeepSeek'
+ if(clean.startsWith('claude-'))return 'Anthropic'
+ if(clean.startsWith('gemini-')||clean.startsWith('models/gemini-'))return 'Google Gemini'
+ return 'OpenAI'
 }

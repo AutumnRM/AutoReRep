@@ -6,10 +6,21 @@ from urllib.request import Request, urlopen
 
 from langchain.tools import tool
 from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
-from langchain_openai import ChatOpenAI
 from pydantic import BaseModel, Field, ValidationError
 
 from . import literature
+from .llm import (
+    ANTHROPIC_BASE_URL,
+    ANTHROPIC_VERSION,
+    DEEPSEEK_BASE_URL,
+    GEMINI_BASE_URL,
+    OPENAI_BASE_URL,
+    _anthropic_url,
+    _gemini_root,
+    build_chat_model,
+    is_local_endpoint,
+    resolve_endpoint,
+)
 from .local import openai_model
 
 
@@ -19,24 +30,74 @@ class ModelUnavailable(ValueError):
 STRATEGIES = {"subspace": ("M-F03-006", "M-F11-001"), "channel": ("M-F10-002", "M-F03-009")}
 NAMES = {"subspace": "低秩子空间", "channel": "通道筛选"}
 
-API = "https://api.deepseek.com"
-OPENAI = "https://api.openai.com/v1"
+API = DEEPSEEK_BASE_URL
+OPENAI = OPENAI_BASE_URL
+ANTHROPIC = ANTHROPIC_BASE_URL
+GEMINI = GEMINI_BASE_URL
 
 
-def check_model(key, model):
-    if not key:
-        return dict(ok=False, message="请先输入密钥或配置环境变量。")
+def list_models(key, *, provider=None, protocol=None, base_url=None, model=""):
+    endpoint = resolve_endpoint(
+        model, provider=provider, protocol=protocol, base_url=base_url
+    )
+    if not key and not is_local_endpoint(endpoint.base_url):
+        return dict(ok=False, models=[], message="请先输入密钥或配置环境变量。")
     try:
-        req = Request((OPENAI if openai_model(model) else API) + "/models", headers={"Authorization": "Bearer " + key})
-        with urlopen(req, timeout=10) as res:
-            models = [x["id"] for x in json.load(res)["data"]]
+        if endpoint.protocol == "anthropic_messages":
+            url = _anthropic_url(endpoint.base_url, "models")
+            headers = {"anthropic-version": ANTHROPIC_VERSION}
+            if key:
+                headers["x-api-key"] = key
+            req = Request(url, headers=headers)
+            with urlopen(req, timeout=10) as res:
+                raw = [x["id"] for x in json.load(res).get("data", []) if isinstance(x, dict) and x.get("id")]
+        elif endpoint.protocol == "google_gemini":
+            url = _gemini_root(endpoint.base_url) + "/models"
+            headers = {"x-goog-api-key": key} if key else {}
+            req = Request(url, headers=headers)
+            with urlopen(req, timeout=10) as res:
+                raw = [
+                    x["name"].removeprefix("models/")
+                    for x in json.load(res).get("models", [])
+                    if isinstance(x, dict) and x.get("name")
+                ]
+        else:
+            headers = {"Authorization": "Bearer " + key} if key else {}
+            req = Request(endpoint.base_url + "/models", headers=headers)
+            with urlopen(req, timeout=10) as res:
+                raw = [x["id"] for x in json.load(res)["data"] if isinstance(x, dict) and x.get("id")]
     except HTTPError as exc:
-        return dict(ok=False, message="鉴权失败，请更换密钥。" if exc.code == 401 else f"服务返回 HTTP {exc.code}。")
+        if exc.code in (401, 403):
+            return dict(ok=False, models=[], message="鉴权失败，请更换密钥。")
+        if exc.code in (404, 405) and endpoint.provider == "custom":
+            return dict(ok=False, models=[], message=f"端点未提供模型列表接口（HTTP {exc.code}），请确认地址与协议。")
+        return dict(ok=False, models=[], message=f"服务返回 HTTP {exc.code}。")
     except (OSError, KeyError, TypeError, ValueError):
-        return dict(ok=False, message="未能读取模型列表，请检查网络和密钥格式。")
-    if model not in models:
-        return dict(ok=False, message=f"密钥可用，列表中没有 {model}。")
-    return dict(ok=True, message=f"鉴权成功，模型列表包含 {model}。")
+        return dict(ok=False, models=[], message="未能读取模型列表，请检查网络和密钥格式。")
+    models = list(dict.fromkeys(raw))
+    return dict(ok=True, models=models, message=f"已获取 {len(models)} 个可用模型。")
+
+
+def check_model(key, model, *, provider=None, protocol=None, base_url=None):
+    endpoint = resolve_endpoint(
+        model, provider=provider, protocol=protocol, base_url=base_url
+    )
+    if not endpoint.model:
+        return dict(ok=False, message="请先输入模型 ID。")
+    listed = list_models(
+        key,
+        provider=endpoint.provider,
+        protocol=endpoint.protocol,
+        base_url=endpoint.base_url,
+        model=endpoint.model,
+    )
+    if not listed["ok"]:
+        return dict(ok=False, message=listed["message"])
+    short = endpoint.model.removeprefix("models/")
+    found = endpoint.model in listed["models"] or short in listed["models"]
+    if not found:
+        return dict(ok=False, message=f"密钥可用，列表中没有 {endpoint.model}。")
+    return dict(ok=True, message=f"鉴权成功，模型列表包含 {endpoint.model}。")
 
 
 class Reference(BaseModel):
@@ -134,26 +195,69 @@ def research_tools(kb):
     return {t.name: t for t in [search_units, read_method]}
 
 
-def model_client(key, model):
-    if openai_model(model):
-        return ChatOpenAI(model=model, api_key=key, base_url=OPENAI, timeout=240,
-                          max_retries=1, use_responses_api=True, output_version="v0", store=False)
-    return ChatOpenAI(model=model, api_key=key, base_url=API, timeout=85,
-                      max_retries=1, extra_body={"thinking": {"type": "disabled"}})
+def model_client(key, model, *, provider=None, protocol=None, base_url=None, http_client=None):
+    return build_chat_model(
+        key,
+        model,
+        provider=provider,
+        protocol=protocol,
+        base_url=base_url,
+        http_client=http_client,
+    )
+
+
+_DEFAULT_MODEL_CLIENT = model_client
+
+
+def open_model_client(factory, key, endpoint):
+    """Call `model_client` with full endpoint metadata, staying compatible with 2-arg test stubs."""
+    if factory is _DEFAULT_MODEL_CLIENT:
+        return factory(
+            key,
+            endpoint.model,
+            provider=endpoint.provider,
+            protocol=endpoint.protocol,
+            base_url=endpoint.base_url,
+        )
+    return factory(key, endpoint.model)
 
 
 def model_error(exc):
     code = getattr(exc, "status_code", None)
-    detail = {401: "密钥鉴权失败", 402: "余额不足", 429: "服务限流", 400: "请求参数不受支持"}
+    if code is None:
+        resp = getattr(exc, "response", None)
+        code = getattr(resp, "status_code", None)
+    detail = {
+        401: "密钥鉴权失败",
+        402: "余额不足",
+        403: "无权访问该模型或端点",
+        404: "端点或模型不存在",
+        429: "服务限流",
+        400: "请求参数不受支持",
+    }
     return f"API {code or type(exc).__name__} · {detail.get(code, '请求未完成')}"
 
 
 class Advisor:
-    def __init__(self, key, model, kb, client=None):
+    def __init__(self, key, model, kb, client=None, *, provider=None, protocol=None, base_url=None):
         self.kb = kb
         self.client = client
         self.key = key
         self.model = model
+        self.provider = provider
+        self.protocol = protocol
+        self.base_url = base_url
+
+    def _ensure_client(self):
+        if self.client is None:
+            ep = resolve_endpoint(
+                self.model,
+                provider=self.provider,
+                protocol=self.protocol,
+                base_url=self.base_url,
+            )
+            self.client = open_model_client(model_client, self.key, ep)
+        return self.client
 
     def ask(self, run, role, instruction, context, schema, *, tools=False, review=None):
         strict = run["mode"] == "model"
@@ -169,8 +273,7 @@ class Advisor:
         record = {"role": role, "round": run["round"], "tools": [], "calls": []}
         run["interactions"].append(record)
         try:
-            if self.client is None:
-                self.client = model_client(self.key, self.model)
+            self._ensure_client()
             messages = [SystemMessage(content=GUIDE + "\n" + instruction),
                         HumanMessage(content=compact(context))]
             if strict and tools:
@@ -302,7 +405,7 @@ class Advisor:
                     HumanMessage(content=compact(spec))]
         for _ in range(2):
             try:
-                self.client = self.client or model_client(self.key, self.model)
+                self._ensure_client()
                 response = self._call(self.client.bind_tools([execute_trial]), messages, run)
             except Exception as exc:
                 record["issue"] = model_error(exc)

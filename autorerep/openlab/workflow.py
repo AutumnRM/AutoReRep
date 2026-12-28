@@ -257,7 +257,21 @@ class OpenResearch:
     def __init__(self, workspace, kb, run, pause=None, client=None):
         self.ws, self.kb, self.root = workspace, kb, workspace.folder(run["id"])
         self.pause = pause or Event()
-        self.agent = Scientist(workspace.key_for(run["model"]), run["model"], kb, client)
+        ep = workspace.endpoint(run["model"])
+        self.agent = Scientist(
+            workspace.key_for(
+                ep.model,
+                provider=ep.provider,
+                protocol=ep.protocol,
+                base_url=ep.base_url,
+            ),
+            ep.model,
+            kb,
+            client,
+            provider=ep.provider,
+            protocol=ep.protocol,
+            base_url=ep.base_url,
+        )
         self.active = 0.0
 
     def save(self, t, name, obj):

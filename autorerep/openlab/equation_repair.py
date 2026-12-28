@@ -205,11 +205,16 @@ Use the last_implementation and last_declaration to audit what actually went wro
             + replay["lead"]["id"]
             + " at the original dose."
         )
-    model = agent.client.bind(
-        response_format={"type": "json_object"},
-        extra_body={"thinking": {"type": "enabled"}},
-        timeout=235,
-    )
+    ep = agent.ws.endpoint(agent.s["model"]) if hasattr(agent, "ws") else None
+    bind_kwargs = {"response_format": {"type": "json_object"}, "timeout": 235}
+    if ep is not None:
+        from ..llm import is_deepseek_endpoint
+
+        if is_deepseek_endpoint(ep):
+            bind_kwargs["extra_body"] = {"thinking": {"type": "enabled"}}
+    elif agent.s.get("model", "").startswith("deepseek"):
+        bind_kwargs["extra_body"] = {"thinking": {"type": "enabled"}}
+    model = agent.client.bind(**bind_kwargs)
     msg = agent.invoke(
         model,
         [SystemMessage(content=request), HumanMessage(content=compact(payload))],

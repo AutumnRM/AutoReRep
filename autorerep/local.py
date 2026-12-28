@@ -78,16 +78,25 @@ def save_json(path, value):
         tmp.unlink(missing_ok=True)
 
 
+from .llm import (
+    PRESETS,
+    PROTOCOLS,
+    PROVIDERS,
+    env_key_names,
+    is_local_endpoint,
+    is_openai_model,
+    key_slot,
+    resolve_endpoint,
+)
+
+
 def openai_model(model):
-    return model.startswith(("gpt-", "o1", "o3", "o4"))
+    return is_openai_model(model)
 
 
-def configured_key(home=None, model=DEFAULT_MODEL):
-    names = (
-        ("OPENAI_API_KEY",)
-        if openai_model(model)
-        else ("DEEPSEEK_API_KEY", "DS_APIKEY")
-    )
+def configured_key(home=None, model=DEFAULT_MODEL, provider=None, protocol=None):
+    endpoint = resolve_endpoint(model, provider=provider, protocol=protocol)
+    names = env_key_names(endpoint.provider, endpoint.protocol)
     key = next((os.getenv(name) for name in names if os.getenv(name)), None)
     if key:
         return key.strip()
@@ -138,28 +147,85 @@ class Workspace:
         self.preferences = self.home / "settings.json"
         self.libraries = library_paths()
         kb = os.getenv("AUTOREREP_KB", self.libraries.get("paper", ""))
+        initial_model = os.getenv("AUTOREREP_MODEL", DEFAULT_MODEL)
+        initial_ep = resolve_endpoint(
+            initial_model,
+            provider=os.getenv("AUTOREREP_PROVIDER") or None,
+            protocol=os.getenv("AUTOREREP_PROTOCOL") or None,
+            base_url=os.getenv("AUTOREREP_BASE_URL") or None,
+        )
         self.config = {
             "kb_path": kb,
-            "model": os.getenv("AUTOREREP_MODEL", DEFAULT_MODEL),
+            "provider": initial_ep.provider,
+            "protocol": initial_ep.protocol,
+            "base_url": initial_ep.base_url,
+            "model": initial_ep.model,
+            "saved_models": [],
             "mode": "model",
         }
         if self.preferences.exists():
-            self.config.update(read_json(self.preferences))
+            saved = read_json(self.preferences)
+            self.config.update(saved)
+            # Migrate legacy settings.json that only stored `model`.
+            ep = resolve_endpoint(
+                self.config["model"],
+                provider=saved.get("provider"),
+                protocol=saved.get("protocol"),
+                base_url=saved.get("base_url"),
+            )
+            self.config["provider"] = ep.provider
+            self.config["protocol"] = ep.protocol
+            self.config["base_url"] = ep.base_url
+            self.config["model"] = ep.model
         self._overrides = {}
+
+    def endpoint(self, model=None, *, provider=None, protocol=None, base_url=None):
+        chosen_model = self.config["model"] if model is None else model
+        same_model = chosen_model == self.config["model"]
+        if provider is None and same_model:
+            provider = self.config.get("provider")
+        if protocol is None and same_model:
+            protocol = self.config.get("protocol")
+        if base_url is None and same_model:
+            base_url = self.config.get("base_url")
+        return resolve_endpoint(
+            chosen_model,
+            provider=provider,
+            protocol=protocol,
+            base_url=base_url,
+        )
 
     @property
     def key(self):
-        return self.key_for(self.config["model"])
+        return self.key_for(
+            self.config["model"],
+            provider=self.config.get("provider"),
+            protocol=self.config.get("protocol"),
+            base_url=self.config.get("base_url"),
+        )
 
-    def key_for(self, model):
-        provider = openai_model(model)
-        if provider in self._overrides:
-            return self._overrides[provider]
-        return configured_key(self.home, model)
+    def key_for(self, model, *, provider=None, protocol=None, base_url=None):
+        ep = self.endpoint(
+            model, provider=provider, protocol=protocol, base_url=base_url
+        )
+        slot = key_slot(ep.provider, ep.protocol)
+        if slot in self._overrides:
+            return self._overrides[slot]
+        token = configured_key(
+            self.home, ep.model, provider=ep.provider, protocol=ep.protocol
+        )
+        if token:
+            return token
+        if ep.provider == "custom" and is_local_endpoint(ep.base_url):
+            return "local-no-key"
+        return ""
 
     def describe(self):
         return {
             **self.config,
+            "presets": PRESETS,
+            "providers": list(PROVIDERS),
+            "protocols": list(PROTOCOLS),
             "libraries": self.libraries,
             "connected": bool(self.key),
             "data_dir": str(self.home),
@@ -175,9 +241,37 @@ class Workspace:
         # Publish model and credentials together only after preferences are durable.
         config = {**self.config, **changes}
         token = config.pop("api_key", None)
+        if "provider" in changes:
+            provider = changes["provider"]
+            protocol = changes.get("protocol")
+            base_url = changes.get("base_url")
+        elif "model" in changes and "protocol" not in changes and "base_url" not in changes:
+            # Legacy update changing only model infers preset if current config wasn't custom.
+            if self.config.get("provider") == "custom":
+                provider = "custom"
+                protocol = self.config.get("protocol")
+                base_url = self.config.get("base_url")
+            else:
+                provider = None
+                protocol = None
+                base_url = None
+        else:
+            provider = config.get("provider")
+            protocol = config.get("protocol")
+            base_url = config.get("base_url")
+        ep = resolve_endpoint(
+            config["model"],
+            provider=provider,
+            protocol=protocol,
+            base_url=base_url,
+        )
+        config["provider"] = ep.provider
+        config["protocol"] = ep.protocol
+        config["base_url"] = ep.base_url
+        config["model"] = ep.model
         save_json(self.preferences, config)
         if token is not None:
-            self._overrides[openai_model(config["model"])] = token.strip()
+            self._overrides[key_slot(ep.provider, ep.protocol)] = token.strip()
         self.config = config
 
     def folder(self, run_id):

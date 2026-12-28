@@ -550,7 +550,7 @@ class Scientist(Advisor):
         if self.client is None:
             if not self.key:
                 raise ModelUnavailable("开放实验需要在线模型，请先配置 模型服务。")
-            self.client = advisor.model_client(self.key, self.model)
+            self._ensure_client()
         model = (
             self.client
             if raw

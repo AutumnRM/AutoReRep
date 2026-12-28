@@ -1550,10 +1550,16 @@ Reduce every registered null to its signed score difference. Show which terms ca
                 save_json(self.base / "brief.json", dict(brief, source=s["project"]))
                 self.save()
             if not self.client:
-                key = self.ws.key_for(s["model"])
+                ep = self.ws.endpoint(s["model"])
+                key = self.ws.key_for(
+                    ep.model,
+                    provider=ep.provider,
+                    protocol=ep.protocol,
+                    base_url=ep.base_url,
+                )
                 if not key:
                     raise advisor.ModelUnavailable("Configure the selected model key.")
-                self.client = advisor.model_client(key, s["model"])
+                self.client = advisor.open_model_client(advisor.model_client, key, ep)
             graph = StateGraph(Flow)
             graph.add_node("researcher", self.think)
             graph.add_node("tools", self.act)
