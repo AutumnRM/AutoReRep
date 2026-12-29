@@ -1,9 +1,11 @@
 """Short, separate LangChain interactions. Only the research graph admits evidence."""
+import inspect
 import json
 from typing import Literal
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+import httpx
 from langchain.tools import tool
 from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
 from pydantic import BaseModel, Field, ValidationError
@@ -14,14 +16,16 @@ from .llm import (
     ANTHROPIC_VERSION,
     DEEPSEEK_BASE_URL,
     GEMINI_BASE_URL,
+    NO_AUTH_SENTINEL,
     OPENAI_BASE_URL,
     _anthropic_url,
     _gemini_root,
     build_chat_model,
-    is_local_endpoint,
     resolve_endpoint,
 )
 from .local import openai_model
+
+_DEFAULT_URLOPEN = urlopen
 
 
 class ModelUnavailable(ValueError):
@@ -36,51 +40,78 @@ ANTHROPIC = ANTHROPIC_BASE_URL
 GEMINI = GEMINI_BASE_URL
 
 
-def list_models(key, *, provider=None, protocol=None, base_url=None, model=""):
+def _get_json(url, headers):
+    if urlopen is _DEFAULT_URLOPEN:
+        res = httpx.get(url, headers=headers, timeout=10.0, follow_redirects=True)
+        res.raise_for_status()
+        return res.json()
+    req = Request(url, headers=headers)
+    with urlopen(req, timeout=10) as res:
+        return json.load(res)
+
+
+def list_models(
+    key, *, provider=None, protocol=None, base_url=None, model="", no_auth=False
+):
     endpoint = resolve_endpoint(
-        model, provider=provider, protocol=protocol, base_url=base_url
+        model,
+        provider=provider,
+        protocol=protocol,
+        base_url=base_url,
+        no_auth=no_auth,
     )
-    if not key and not is_local_endpoint(endpoint.base_url):
+    effective_key = "" if endpoint.no_auth or key == NO_AUTH_SENTINEL else (key or "")
+    if not effective_key and not endpoint.no_auth:
         return dict(ok=False, models=[], message="请先输入密钥或配置环境变量。")
     try:
         if endpoint.protocol == "anthropic_messages":
             url = _anthropic_url(endpoint.base_url, "models")
             headers = {"anthropic-version": ANTHROPIC_VERSION}
-            if key:
-                headers["x-api-key"] = key
-            req = Request(url, headers=headers)
-            with urlopen(req, timeout=10) as res:
-                raw = [x["id"] for x in json.load(res).get("data", []) if isinstance(x, dict) and x.get("id")]
+            if effective_key:
+                headers["x-api-key"] = effective_key
+            data = _get_json(url, headers)
+            raw = [x["id"] for x in data.get("data", []) if isinstance(x, dict) and x.get("id")]
         elif endpoint.protocol == "google_gemini":
             url = _gemini_root(endpoint.base_url) + "/models"
-            headers = {"x-goog-api-key": key} if key else {}
-            req = Request(url, headers=headers)
-            with urlopen(req, timeout=10) as res:
-                raw = [
-                    x["name"].removeprefix("models/")
-                    for x in json.load(res).get("models", [])
-                    if isinstance(x, dict) and x.get("name")
-                ]
+            headers = {"x-goog-api-key": effective_key} if effective_key else {}
+            data = _get_json(url, headers)
+            raw = [
+                x["name"].removeprefix("models/")
+                for x in data.get("models", [])
+                if isinstance(x, dict) and x.get("name")
+            ]
         else:
-            headers = {"Authorization": "Bearer " + key} if key else {}
-            req = Request(endpoint.base_url + "/models", headers=headers)
-            with urlopen(req, timeout=10) as res:
-                raw = [x["id"] for x in json.load(res)["data"] if isinstance(x, dict) and x.get("id")]
+            headers = {"Authorization": "Bearer " + effective_key} if effective_key else {}
+            data = _get_json(endpoint.base_url + "/models", headers)
+            raw = [x["id"] for x in data["data"] if isinstance(x, dict) and x.get("id")]
     except HTTPError as exc:
         if exc.code in (401, 403):
             return dict(ok=False, models=[], message="鉴权失败，请更换密钥。")
         if exc.code in (404, 405) and endpoint.provider == "custom":
             return dict(ok=False, models=[], message=f"端点未提供模型列表接口（HTTP {exc.code}），请确认地址与协议。")
         return dict(ok=False, models=[], message=f"服务返回 HTTP {exc.code}。")
-    except (OSError, KeyError, TypeError, ValueError):
+    except httpx.HTTPStatusError as exc:
+        code = exc.response.status_code
+        if code in (401, 403):
+            return dict(ok=False, models=[], message="鉴权失败，请更换密钥。")
+        if code in (404, 405) and endpoint.provider == "custom":
+            return dict(ok=False, models=[], message=f"端点未提供模型列表接口（HTTP {code}），请确认地址与协议。")
+        return dict(ok=False, models=[], message=f"服务返回 HTTP {code}。")
+    except (OSError, httpx.HTTPError, KeyError, TypeError, ValueError):
         return dict(ok=False, models=[], message="未能读取模型列表，请检查网络和密钥格式。")
     models = list(dict.fromkeys(raw))
     return dict(ok=True, models=models, message=f"已获取 {len(models)} 个可用模型。")
 
 
-def check_model(key, model, *, provider=None, protocol=None, base_url=None):
+def check_model(
+    key, model, *, provider=None, protocol=None, base_url=None, no_auth=False
+):
     endpoint = resolve_endpoint(
-        model, provider=provider, protocol=protocol, base_url=base_url
+        model,
+        provider=provider,
+        protocol=protocol,
+        base_url=base_url,
+        no_auth=no_auth,
     )
     if not endpoint.model:
         return dict(ok=False, message="请先输入模型 ID。")
@@ -90,6 +121,7 @@ def check_model(key, model, *, provider=None, protocol=None, base_url=None):
         protocol=endpoint.protocol,
         base_url=endpoint.base_url,
         model=endpoint.model,
+        no_auth=endpoint.no_auth,
     )
     if not listed["ok"]:
         return dict(ok=False, message=listed["message"])
@@ -195,30 +227,43 @@ def research_tools(kb):
     return {t.name: t for t in [search_units, read_method]}
 
 
-def model_client(key, model, *, provider=None, protocol=None, base_url=None, http_client=None):
+def model_client(
+    key,
+    model,
+    *,
+    provider=None,
+    protocol=None,
+    base_url=None,
+    no_auth=False,
+    http_client=None,
+):
     return build_chat_model(
         key,
         model,
         provider=provider,
         protocol=protocol,
         base_url=base_url,
+        no_auth=no_auth,
         http_client=http_client,
     )
 
 
-_DEFAULT_MODEL_CLIENT = model_client
-
-
 def open_model_client(factory, key, endpoint):
-    """Call `model_client` with full endpoint metadata, staying compatible with 2-arg test stubs."""
-    if factory is _DEFAULT_MODEL_CLIENT:
-        return factory(
-            key,
-            endpoint.model,
+    """Pass full endpoint metadata when `factory` accepts it, while keeping 2-arg test stubs working."""
+    try:
+        params = inspect.signature(factory).parameters
+    except (TypeError, ValueError):
+        params = {}
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    if has_var_kw or {"provider", "protocol", "base_url"}.issubset(params):
+        kwargs = dict(
             provider=endpoint.provider,
             protocol=endpoint.protocol,
             base_url=endpoint.base_url,
         )
+        if has_var_kw or "no_auth" in params:
+            kwargs["no_auth"] = endpoint.no_auth
+        return factory(key, endpoint.model, **kwargs)
     return factory(key, endpoint.model)
 
 
@@ -239,7 +284,18 @@ def model_error(exc):
 
 
 class Advisor:
-    def __init__(self, key, model, kb, client=None, *, provider=None, protocol=None, base_url=None):
+    def __init__(
+        self,
+        key,
+        model,
+        kb,
+        client=None,
+        *,
+        provider=None,
+        protocol=None,
+        base_url=None,
+        no_auth=False,
+    ):
         self.kb = kb
         self.client = client
         self.key = key
@@ -247,6 +303,7 @@ class Advisor:
         self.provider = provider
         self.protocol = protocol
         self.base_url = base_url
+        self.no_auth = no_auth
 
     def _ensure_client(self):
         if self.client is None:
@@ -255,6 +312,7 @@ class Advisor:
                 provider=self.provider,
                 protocol=self.protocol,
                 base_url=self.base_url,
+                no_auth=self.no_auth,
             )
             self.client = open_model_client(model_client, self.key, ep)
         return self.client

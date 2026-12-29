@@ -7,20 +7,52 @@ import { ApiOutlined, BgColorsOutlined, CheckOutlined, CloseOutlined, DatabaseOu
 import { api,errorText,type Protocol,type Provider,type SavedModel,type Settings } from '../api'
 const props=defineProps<{settings:Settings}>()
 const emit=defineEmits<{close:[],saved:[]}>()
-const DEFAULT_URLS:Record<Protocol,string>={
+const FALLBACK_URLS:Record<Protocol,string>={
  openai_chat:'https://api.openai.com/v1',
  openai_responses:'https://api.openai.com/v1',
  anthropic_messages:'https://api.anthropic.com',
  google_gemini:'https://generativelanguage.googleapis.com'
 }
-const PRESET_MAP:Record<'deepseek'|'openai',{protocol:Protocol,base_url:string,model:string}>={
- deepseek:{protocol:'openai_chat',base_url:'https://api.deepseek.com',model:'deepseek-flash'},
- openai:{protocol:'openai_responses',base_url:'https://api.openai.com/v1',model:'gpt-6.3-astra'}
+const protocolDefaults=computed<Record<Protocol,string>>(()=>({
+ ...FALLBACK_URLS,
+ ...(props.settings.protocol_defaults||{})
+}))
+const presetInfo=computed(()=>({
+ deepseek:props.settings.presets?.deepseek||{
+  provider:'deepseek' as Provider,
+  protocol:'openai_chat' as Protocol,
+  base_url:'https://api.deepseek.com',
+  default_model:'deepseek-flash',
+  models:['deepseek-flash','deepseek-v4-pro']
+ },
+ openai:props.settings.presets?.openai||{
+  provider:'openai' as Provider,
+  protocol:'openai_responses' as Protocol,
+  base_url:'https://api.openai.com/v1',
+  default_model:'gpt-6.3-astra',
+  models:['gpt-6.3-astra']
+ }
+}))
+function inferInitialProvider(value:string):Provider{
+ const clean=value.trim().toLowerCase()
+ if(clean.startsWith('deepseek'))return 'deepseek'
+ if(clean.startsWith('gpt-')||clean.startsWith('o1')||clean.startsWith('o3')||clean.startsWith('o4'))return 'openai'
+ return 'custom'
 }
-const initialProvider:Provider=props.settings.provider||(props.settings.model.trim().startsWith('deepseek-')?'deepseek':'openai')
+function hostOf(url:string){
+ try{return new URL(url.trim()).host.toLowerCase()}catch{return url.trim().toLowerCase()}
+}
+const initialProvider:Provider=props.settings.provider||inferInitialProvider(props.settings.model)
 const providerId=ref<Provider>(initialProvider)
-const protocol=ref<Protocol>(props.settings.protocol||(initialProvider==='deepseek'?'openai_chat':'openai_responses'))
-const baseUrl=ref(props.settings.base_url||(initialProvider==='custom'?DEFAULT_URLS[protocol.value]:PRESET_MAP[initialProvider].base_url))
+const protocol=ref<Protocol>(
+ props.settings.protocol||
+ (initialProvider==='custom'?'openai_chat':presetInfo.value[initialProvider].protocol)
+)
+const baseUrl=ref(
+ props.settings.base_url||
+ (initialProvider==='custom'?protocolDefaults.value[protocol.value]:presetInfo.value[initialProvider].base_url)
+)
+const noAuth=ref(Boolean(props.settings.no_auth&&initialProvider==='custom'))
 const model=ref(props.settings.model)
 const kb=ref(props.settings.kb_path)
 const catalogs=props.settings.libraries
@@ -39,6 +71,7 @@ const checking=ref(false)
 const fetchingModels=ref(false)
 const fetchedModels=ref<string[]>([])
 const savedModels=ref<SavedModel[]>([...(props.settings.saved_models||[])])
+const savedDirty=ref(false)
 const checkResult=ref<{ok:boolean,message:string}>()
 const providerOptions=computed(()=>[
  {label:'DeepSeek (DS)',value:'deepseek'},
@@ -52,17 +85,12 @@ const protocolOptions=computed(()=>[
  {label:'Google Gemini API (generateContent)',value:'google_gemini'}
 ])
 const presetModelOptions=computed(()=>{
- if(providerId.value==='deepseek')return [
-  {label:'DeepSeek · deepseek-flash',value:'deepseek-flash'},
-  {label:'DeepSeek · deepseek-v4-pro',value:'deepseek-v4-pro'}
- ]
- if(providerId.value==='openai')return [
-  {label:'OpenAI · gpt-6.3-astra',value:'gpt-6.3-astra'},
-  {label:'OpenAI · gpt-6.2-sol',value:'gpt-6.2-sol'},
-  {label:'OpenAI · gpt-6.2-terra',value:'gpt-6.2-terra'},
-  {label:'OpenAI · gpt-6-luna',value:'gpt-6-luna'},
-  {label:'OpenAI · gpt-5.6-luna',value:'gpt-5.6-luna'}
- ]
+ if(providerId.value==='deepseek'){
+  return (presetInfo.value.deepseek.models||[presetInfo.value.deepseek.default_model]).map(id=>({label:`DeepSeek · ${id}`,value:id}))
+ }
+ if(providerId.value==='openai'){
+  return (presetInfo.value.openai.models||[presetInfo.value.openai.default_model]).map(id=>({label:`OpenAI · ${id}`,value:id}))
+ }
  return []
 })
 const modelOptions=computed(()=>{
@@ -77,40 +105,46 @@ const modelPlaceholder=computed(()=>
   : (presetModelOptions.value[0]?.value||'deepseek-flash')
 )
 const family=computed(()=>provider(model.value,providerId.value,protocol.value))
-const keySlot=computed(()=>providerId.value==='custom'?`custom:${protocol.value}`:providerId.value)
+const urlPlaceholder=computed(()=>providerId.value==='custom'?protocolDefaults.value[protocol.value]:presetInfo.value[providerId.value].base_url)
+const effectiveUrl=computed(()=>(baseUrl.value.trim()||urlPlaceholder.value).replace(/\/+$/,''))
+const keySlot=computed(()=>`${providerId.value}|${protocol.value}|${hostOf(effectiveUrl.value)}`)
 const savedSlot=computed(()=>{
- const p=props.settings.provider||(props.settings.model.trim().startsWith('deepseek-')?'deepseek':'openai')
- const pr=props.settings.protocol||(p==='deepseek'?'openai_chat':'openai_responses')
- return p==='custom'?`custom:${pr}`:p
+ const p=props.settings.provider||inferInitialProvider(props.settings.model)
+ const pr=props.settings.protocol||(p==='custom'?'openai_chat':presetInfo.value[p].protocol)
+ const url=props.settings.base_url||(p==='custom'?protocolDefaults.value[pr]:presetInfo.value[p].base_url)
+ return `${p}|${pr}|${hostOf(url)}`
 })
-const knownKey=computed(()=>props.settings.connected&&keySlot.value===savedSlot.value)
-const urlPlaceholder=computed(()=>providerId.value==='custom'?DEFAULT_URLS[protocol.value]:PRESET_MAP[providerId.value].base_url)
-function entryKey(item:Pick<SavedModel,'provider'|'protocol'|'base_url'|'model'>){
- return [item.provider,item.protocol,item.base_url.trim().replace(/\/+$/,''),item.model.trim()].join('|')
+const knownKey=computed(()=>Boolean(noAuth.value&&providerId.value==='custom')||(props.settings.connected&&keySlot.value===savedSlot.value))
+function entryKey(item:Pick<SavedModel,'provider'|'protocol'|'base_url'|'model'|'no_auth'>){
+ return [item.provider,item.protocol,item.base_url.trim().replace(/\/+$/,''),item.model.trim(),item.no_auth?'1':'0'].join('|')
 }
-const currentKey=computed(()=>entryKey({provider:providerId.value,protocol:protocol.value,base_url:baseUrl.value,model:model.value}))
+const currentKey=computed(()=>entryKey({provider:providerId.value,protocol:protocol.value,base_url:effectiveUrl.value,model:model.value,no_auth:providerId.value==='custom'&&noAuth.value}))
 function addSavedModel(){
  const id=model.value.trim()
  if(!id)return
  const entry:SavedModel={
   provider:providerId.value,
   protocol:protocol.value,
-  base_url:(baseUrl.value.trim()||urlPlaceholder.value).replace(/\/+$/,''),
+  base_url:effectiveUrl.value,
+  no_auth:providerId.value==='custom'&&noAuth.value,
   model:id
  }
  const key=entryKey(entry)
  if(!savedModels.value.some(item=>entryKey(item)===key)){
   savedModels.value.push(entry)
+  savedDirty.value=true
  }
 }
 function applySavedModel(item:SavedModel){
  providerId.value=item.provider
  protocol.value=item.protocol
- baseUrl.value=item.base_url||(item.provider==='custom'?DEFAULT_URLS[item.protocol]:PRESET_MAP[item.provider].base_url)
+ baseUrl.value=item.base_url||(item.provider==='custom'?protocolDefaults.value[item.protocol]:presetInfo.value[item.provider].base_url)
+ noAuth.value=Boolean(item.no_auth&&item.provider==='custom')
  model.value=item.model
 }
 function removeSavedModel(index:number){
  savedModels.value.splice(index,1)
+ savedDirty.value=true
 }
 function savedTag(item:SavedModel){
  if(item.provider==='deepseek')return 'DS'
@@ -120,17 +154,19 @@ function savedTag(item:SavedModel){
 function onProviderChange(next:Provider){
  fetchedModels.value=[]
  if(next==='deepseek'||next==='openai'){
-  const preset=PRESET_MAP[next]
+  const preset=presetInfo.value[next]
+  const other=presetInfo.value[next==='deepseek'?'openai':'deepseek']
   protocol.value=preset.protocol
   baseUrl.value=preset.base_url
-  if(!model.value.trim()||model.value===PRESET_MAP[next==='deepseek'?'openai':'deepseek'].model){
-   model.value=preset.model
+  noAuth.value=false
+  if(!model.value.trim()||model.value===other.default_model){
+   model.value=preset.default_model
   }
  }else{
-  if(!baseUrl.value.trim()||baseUrl.value===PRESET_MAP.deepseek.base_url||baseUrl.value===PRESET_MAP.openai.base_url){
-   baseUrl.value=DEFAULT_URLS[protocol.value]
+  if(!baseUrl.value.trim()||baseUrl.value===presetInfo.value.deepseek.base_url||baseUrl.value===presetInfo.value.openai.base_url){
+   baseUrl.value=protocolDefaults.value[protocol.value]
   }
-  if(model.value===PRESET_MAP.deepseek.model||model.value===PRESET_MAP.openai.model){
+  if(model.value===presetInfo.value.deepseek.default_model||model.value===presetInfo.value.openai.default_model){
    model.value=''
   }
  }
@@ -139,19 +175,22 @@ watch(protocol,(next,prev)=>{
  fetchedModels.value=[]
  if(providerId.value!=='custom')return
  const current=baseUrl.value.trim()
- if(!current||current===DEFAULT_URLS[prev]||current===PRESET_MAP.deepseek.base_url||current===PRESET_MAP.openai.base_url){
-  baseUrl.value=DEFAULT_URLS[next]
+ if(!current||current===protocolDefaults.value[prev]||current===presetInfo.value.deepseek.base_url||current===presetInfo.value.openai.base_url){
+  baseUrl.value=protocolDefaults.value[next]
  }
 })
 watch(baseUrl,()=>{fetchedModels.value=[]})
 watch(keySlot,()=>{apiKey.value='';issue.value=''})
-watch([providerId,protocol,baseUrl,model,apiKey,()=>ui.primary],()=>{checkResult.value=undefined;issue.value=''})
+watch([providerId,protocol,baseUrl,noAuth,model,apiKey,()=>ui.primary],()=>{checkResult.value=undefined;issue.value=''})
+function sameSnapshot(s:{provider:Provider,protocol:Protocol,base_url:string,no_auth:boolean,model:string,api_key:string}){
+ return s.provider===providerId.value&&s.protocol===protocol.value&&s.base_url===baseUrl.value&&s.no_auth===noAuth.value&&s.model===model.value&&s.api_key===apiKey.value
+}
 async function loadModels(){
- const snapshot={provider:providerId.value,protocol:protocol.value,base_url:baseUrl.value,model:model.value,api_key:apiKey.value}
+ const snapshot={provider:providerId.value,protocol:protocol.value,base_url:baseUrl.value,no_auth:providerId.value==='custom'&&noAuth.value,model:model.value,api_key:apiKey.value}
  fetchingModels.value=true;checkResult.value=undefined
  try{
   const result=await api.fetchModels(snapshot)
-  if(snapshot.provider===providerId.value&&snapshot.protocol===protocol.value&&snapshot.base_url===baseUrl.value){
+  if(snapshot.provider===providerId.value&&snapshot.protocol===protocol.value&&snapshot.base_url===baseUrl.value&&snapshot.no_auth===(providerId.value==='custom'&&noAuth.value)){
    if(result.ok){
     fetchedModels.value=result.models
     if(!model.value.trim()&&result.models.length)model.value=result.models[0]
@@ -159,7 +198,7 @@ async function loadModels(){
    checkResult.value={ok:result.ok,message:result.message}
   }
  }catch(e){
-  checkResult.value={ok:false,message:errorText(e)}
+  if(snapshot.provider===providerId.value&&snapshot.protocol===protocol.value&&snapshot.base_url===baseUrl.value)checkResult.value={ok:false,message:errorText(e)}
  }finally{fetchingModels.value=false}
 }
 const checkText=computed(()=>{
@@ -174,15 +213,15 @@ const checkText=computed(()=>{
  return status?status[0]:t('连接错误','Check your connection and API key.','Vérifiez la connexion et la clé API.')
 })
 async function checkConnection(){
- const snapshot={provider:providerId.value,protocol:protocol.value,base_url:baseUrl.value,model:model.value,api_key:apiKey.value}
+ const snapshot={provider:providerId.value,protocol:protocol.value,base_url:baseUrl.value,no_auth:providerId.value==='custom'&&noAuth.value,model:model.value,api_key:apiKey.value}
  checking.value=true;checkResult.value=undefined
  try{
    const result=await api.checkSettings(snapshot)
-   if(snapshot.model===model.value&&snapshot.api_key===apiKey.value&&snapshot.provider===providerId.value&&snapshot.protocol===protocol.value&&snapshot.base_url===baseUrl.value){
+   if(sameSnapshot(snapshot)){
     checkResult.value=result
    }
  }catch(e){
-   if(snapshot.model===model.value&&snapshot.api_key===apiKey.value)checkResult.value={ok:false,message:errorText(e)}
+   if(sameSnapshot(snapshot))checkResult.value={ok:false,message:errorText(e)}
  }finally{checking.value=false}
 }
 async function save(){
@@ -192,11 +231,13 @@ async function save(){
       provider:providerId.value,
       protocol:protocol.value,
       base_url:baseUrl.value.trim(),
+      no_auth:providerId.value==='custom'&&noAuth.value,
       model:model.value.trim(),
       saved_models:savedModels.value,
       kb_path:kb.value.trim(),
       mode:mode.value,
       ...(apiKey.value.trim()?{api_key:apiKey.value.trim()}:{})})
+   savedDirty.value=false
    message.success(t('已保存本地设置','Settings saved','Paramètres enregistrés')); emit('saved')
  } catch(e) {issue.value=errorText(e)}
  finally {saving.value=false}
@@ -243,6 +284,10 @@ async function save(){
    <label>{{t('接口端点 (Base URL)','Endpoint (Base URL)','Point de terminaison (Base URL)')}}
     <Input v-model:value="baseUrl" :placeholder="urlPlaceholder" allow-clear/>
    </label>
+   <div class="auth-toggle">
+    <span>{{t('无需鉴权（本地或内网免密钥服务）','No auth required (local / LAN endpoint)','Sans clé (service local / LAN)')}}</span>
+    <Switch v-model:checked="noAuth" :aria-label="t('无需鉴权','No auth required','Sans authentification')"/>
+   </div>
   </template>
   <label>{{t('模型 ID','Model ID','Identifiant du modèle')}}
    <div class="model-row">
@@ -251,22 +296,23 @@ async function save(){
     <Button @click="loadModels" :loading="fetchingModels" :title="t('从当前端点自动拉取可用模型列表','Fetch available models from endpoint','Récupérer la liste des modèles')"><ReloadOutlined/>{{t('获取列表','Fetch','Lister')}}</Button>
    </div>
   </label>
-  <label>{{family}} API Key <span class="small-note" :class="{configured:knownKey}">{{ knownKey?t('已配置','Configured','Configurée'):t('可读取本地配置','From local settings','Configuration locale') }}</span>
-   <InputPassword v-model:value="apiKey" autocomplete="new-password" :placeholder="t('留空使用本地配置（本地端点可留空）','Blank uses local settings or localhost','Vide pour utiliser la configuration locale')"/>
+  <label v-if="!(providerId==='custom'&&noAuth)">{{family}} API Key <span class="small-note" :class="{configured:knownKey}">{{ knownKey?t('已配置','Configured','Configurée'):t('可读取本地配置','From local settings','Configuration locale') }}</span>
+   <InputPassword v-model:value="apiKey" autocomplete="new-password" :placeholder="providerId==='custom'?t('留空仅读取 AUTOREREP_API_KEY','Blank reads AUTOREREP_API_KEY only','Vide : lit uniquement AUTOREREP_API_KEY'):t('留空使用本地配置','Blank uses local settings','Vide pour utiliser la configuration locale')"/>
   </label>
-  <p class="muted">{{t('输入的密钥仅本次进程有效，重启后使用环境配置。','The key is kept only until restart.','La clé est conservée jusqu’au redémarrage.')}}</p>
+  <p v-if="!(providerId==='custom'&&noAuth)" class="muted">{{t('输入的密钥仅本次进程有效，重启后使用环境配置。','The key is kept only until restart.','La clé est conservée jusqu’au redémarrage.')}}</p>
   <div class="action-row">
    <Button @click="checkConnection" :disabled="!model.trim()" :loading="checking"><ApiOutlined/>{{t('测试连接','Test connection','Tester la connexion')}}</Button>
    <Button @click="addSavedModel" :disabled="!model.trim()"><PlusOutlined/>{{t('添加到常用模型','Save to list','Ajouter à la liste')}}</Button>
   </div>
-  <section v-if="savedModels.length" class="saved-models">
+  <section v-if="savedModels.length||savedDirty" class="saved-models">
    <div class="saved-head">{{t('已保存的模型（点击切换）','Saved models (click to switch)','Modèles enregistrés')}}</div>
-   <div class="saved-chips">
+   <div v-if="savedModels.length" class="saved-chips">
     <span v-for="(item,idx) in savedModels" :key="entryKey(item)" class="saved-chip" :class="{active:entryKey(item)===currentKey}">
      <button type="button" class="chip-main" @click="applySavedModel(item)"><em>{{savedTag(item)}}</em>{{item.model}}</button>
      <button type="button" class="chip-del" :aria-label="t('移除','Remove','Supprimer')" @click="removeSavedModel(idx)"><CloseOutlined/></button>
     </span>
    </div>
+   <div v-if="savedDirty" class="saved-hint">{{t('列表已修改，点击下方「保存设置」生效。','Click Save below to persist list changes.','Cliquez sur Enregistrer pour conserver la liste.')}}</div>
   </section>
   <Alert v-if="checkResult" show-icon :type="checkResult.ok?'success':'warning'" :message="checkText"/>
   <h3><DatabaseOutlined/>{{t('研究资料库','Reference library','Bibliothèque de recherche')}}</h3>
@@ -311,9 +357,11 @@ async function save(){
 .prefs .mode-pick{margin:0}
 .model-row{display:flex;gap:8px;align-items:center}
 .model-row :deep(.ant-select){flex:1;min-width:0}
+.auth-toggle{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:12px 0 4px;font-size:13px;color:var(--text)}
 .action-row{display:flex;gap:8px;flex-wrap:wrap}
 .saved-models{margin-top:12px;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--canvas)}
 .saved-head{font-size:12px;color:var(--muted);margin-bottom:8px}
+.saved-hint{font-size:12px;color:var(--tint);margin-top:8px}
 .saved-chips{display:flex;flex-wrap:wrap;gap:6px}
 .saved-chip{display:inline-flex;align-items:center;border:1px solid var(--line);border-radius:7px;background:white;font-size:12px;overflow:hidden}
 .saved-chip.active{border-color:var(--accent);background:var(--soft);color:var(--tint)}

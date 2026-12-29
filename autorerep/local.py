@@ -79,11 +79,12 @@ def save_json(path, value):
 
 
 from .llm import (
+    NO_AUTH_SENTINEL,
     PRESETS,
+    PROTOCOL_DEFAULTS,
     PROTOCOLS,
     PROVIDERS,
     env_key_names,
-    is_local_endpoint,
     is_openai_model,
     key_slot,
     resolve_endpoint,
@@ -94,9 +95,13 @@ def openai_model(model):
     return is_openai_model(model)
 
 
-def configured_key(home=None, model=DEFAULT_MODEL, provider=None, protocol=None):
-    endpoint = resolve_endpoint(model, provider=provider, protocol=protocol)
-    names = env_key_names(endpoint.provider, endpoint.protocol)
+def configured_key(
+    home=None, model=DEFAULT_MODEL, provider=None, protocol=None, base_url=None
+):
+    endpoint = resolve_endpoint(
+        model, provider=provider, protocol=protocol, base_url=base_url
+    )
+    names = env_key_names(endpoint)
     key = next((os.getenv(name) for name in names if os.getenv(name)), None)
     if key:
         return key.strip()
@@ -148,17 +153,24 @@ class Workspace:
         self.libraries = library_paths()
         kb = os.getenv("AUTOREREP_KB", self.libraries.get("paper", ""))
         initial_model = os.getenv("AUTOREREP_MODEL", DEFAULT_MODEL)
+        env_no_auth = os.getenv("AUTOREREP_NO_AUTH", "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+        }
         initial_ep = resolve_endpoint(
             initial_model,
             provider=os.getenv("AUTOREREP_PROVIDER") or None,
             protocol=os.getenv("AUTOREREP_PROTOCOL") or None,
             base_url=os.getenv("AUTOREREP_BASE_URL") or None,
+            no_auth=env_no_auth,
         )
         self.config = {
             "kb_path": kb,
             "provider": initial_ep.provider,
             "protocol": initial_ep.protocol,
             "base_url": initial_ep.base_url,
+            "no_auth": initial_ep.no_auth,
             "model": initial_ep.model,
             "saved_models": [],
             "mode": "model",
@@ -172,14 +184,24 @@ class Workspace:
                 provider=saved.get("provider"),
                 protocol=saved.get("protocol"),
                 base_url=saved.get("base_url"),
+                no_auth=saved.get("no_auth"),
             )
             self.config["provider"] = ep.provider
             self.config["protocol"] = ep.protocol
             self.config["base_url"] = ep.base_url
+            self.config["no_auth"] = ep.no_auth
             self.config["model"] = ep.model
         self._overrides = {}
 
-    def endpoint(self, model=None, *, provider=None, protocol=None, base_url=None):
+    def endpoint(
+        self,
+        model=None,
+        *,
+        provider=None,
+        protocol=None,
+        base_url=None,
+        no_auth=None,
+    ):
         chosen_model = self.config["model"] if model is None else model
         same_model = chosen_model == self.config["model"]
         if provider is None and same_model:
@@ -188,42 +210,71 @@ class Workspace:
             protocol = self.config.get("protocol")
         if base_url is None and same_model:
             base_url = self.config.get("base_url")
+        if no_auth is None and same_model:
+            no_auth = self.config.get("no_auth")
         return resolve_endpoint(
             chosen_model,
             provider=provider,
             protocol=protocol,
             base_url=base_url,
+            no_auth=no_auth,
         )
+
+    def endpoint_for_run(self, run):
+        """Resolve a run's persisted endpoint, independent of later settings changes."""
+        saved = run.get("model_endpoint") if isinstance(run, dict) else None
+        model = run["model"] if isinstance(run, dict) else self.config["model"]
+        if isinstance(saved, dict):
+            return resolve_endpoint(
+                model,
+                provider=saved.get("provider"),
+                protocol=saved.get("protocol"),
+                base_url=saved.get("base_url"),
+                no_auth=saved.get("no_auth"),
+            )
+        return self.endpoint(model)
 
     @property
     def key(self):
-        return self.key_for(
-            self.config["model"],
-            provider=self.config.get("provider"),
-            protocol=self.config.get("protocol"),
-            base_url=self.config.get("base_url"),
-        )
+        return self.key_for_endpoint(self.endpoint())
 
-    def key_for(self, model, *, provider=None, protocol=None, base_url=None):
-        ep = self.endpoint(
-            model, provider=provider, protocol=protocol, base_url=base_url
-        )
-        slot = key_slot(ep.provider, ep.protocol)
+    def key_for_endpoint(self, ep):
+        if ep.no_auth:
+            return NO_AUTH_SENTINEL
+        slot = key_slot(ep)
         if slot in self._overrides:
             return self._overrides[slot]
-        token = configured_key(
-            self.home, ep.model, provider=ep.provider, protocol=ep.protocol
+        return configured_key(
+            self.home,
+            ep.model,
+            provider=ep.provider,
+            protocol=ep.protocol,
+            base_url=ep.base_url,
         )
-        if token:
-            return token
-        if ep.provider == "custom" and is_local_endpoint(ep.base_url):
-            return "local-no-key"
-        return ""
+
+    def key_for(
+        self,
+        model,
+        *,
+        provider=None,
+        protocol=None,
+        base_url=None,
+        no_auth=None,
+    ):
+        ep = self.endpoint(
+            model,
+            provider=provider,
+            protocol=protocol,
+            base_url=base_url,
+            no_auth=no_auth,
+        )
+        return self.key_for_endpoint(ep)
 
     def describe(self):
         return {
             **self.config,
             "presets": PRESETS,
+            "protocol_defaults": PROTOCOL_DEFAULTS,
             "providers": list(PROVIDERS),
             "protocols": list(PROTOCOLS),
             "libraries": self.libraries,
@@ -245,33 +296,44 @@ class Workspace:
             provider = changes["provider"]
             protocol = changes.get("protocol")
             base_url = changes.get("base_url")
-        elif "model" in changes and "protocol" not in changes and "base_url" not in changes:
+            no_auth = changes.get("no_auth")
+        elif (
+            "model" in changes
+            and "protocol" not in changes
+            and "base_url" not in changes
+            and "no_auth" not in changes
+        ):
             # Legacy update changing only model infers preset if current config wasn't custom.
             if self.config.get("provider") == "custom":
                 provider = "custom"
                 protocol = self.config.get("protocol")
                 base_url = self.config.get("base_url")
+                no_auth = self.config.get("no_auth")
             else:
                 provider = None
                 protocol = None
                 base_url = None
+                no_auth = False
         else:
             provider = config.get("provider")
             protocol = config.get("protocol")
             base_url = config.get("base_url")
+            no_auth = config.get("no_auth")
         ep = resolve_endpoint(
             config["model"],
             provider=provider,
             protocol=protocol,
             base_url=base_url,
+            no_auth=no_auth,
         )
         config["provider"] = ep.provider
         config["protocol"] = ep.protocol
         config["base_url"] = ep.base_url
+        config["no_auth"] = ep.no_auth
         config["model"] = ep.model
         save_json(self.preferences, config)
         if token is not None:
-            self._overrides[key_slot(ep.provider, ep.protocol)] = token.strip()
+            self._overrides[key_slot(ep)] = token.strip()
         self.config = config
 
     def folder(self, run_id):

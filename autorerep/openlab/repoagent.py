@@ -200,10 +200,12 @@ def create_study(ws, slug, req, *, workbench=None):
     if project["assessment_id"] or project["holdout_used"]:
         panels = 0
     now = timestamp()
+    ep = ws.endpoint()
     study = dict(
         id=rid,
         project=project,
-        model=ws.config["model"],
+        model=ep.model,
+        model_endpoint=ep.to_dict(),
         **req.model_dump(),
         # Until the scheduler accepts the job, this checkpoint must be resumable.
         status="paused",
@@ -932,7 +934,27 @@ class ProjectAgent:
             if "note" in turn:
                 messages.append(HumanMessage(content=turn["note"]))
             else:
-                messages.append(AIMessage(content="", tool_calls=turn["calls"]))
+                clean_calls = []
+                sigs = {}
+                for c in turn["calls"]:
+                    if sig := c.get("thought_signature"):
+                        sigs[c["id"]] = sig
+                    clean_calls.append(
+                        {
+                            "name": c["name"],
+                            "args": c["args"],
+                            "id": c["id"],
+                            "type": c.get("type", "tool_call"),
+                        }
+                    )
+                extra = {"gemini_thought_signatures": sigs} if sigs else {}
+                messages.append(
+                    AIMessage(
+                        content="",
+                        tool_calls=clean_calls,
+                        additional_kwargs=extra,
+                    )
+                )
                 for c, v in zip(turn["calls"], turn["results"]):
                     messages.append(ToolMessage(content=v, tool_call_id=c["id"]))
         state = (
@@ -995,8 +1017,21 @@ class ProjectAgent:
             if role
             else self.invoke(model, messages)
         )
+        msg_sigs = (getattr(msg, "additional_kwargs", None) or {}).get(
+            "gemini_thought_signatures"
+        ) or {}
         calls = [
-            {"name": c["name"], "args": c["args"], "id": c["id"], "type": "tool_call"}
+            {
+                "name": c["name"],
+                "args": c["args"],
+                "id": c["id"],
+                "type": "tool_call",
+                **(
+                    {"thought_signature": msg_sigs[c["id"]]}
+                    if c["id"] in msg_sigs
+                    else {}
+                ),
+            }
             for c in msg.tool_calls
         ]
         if not calls:
@@ -1550,13 +1585,8 @@ Reduce every registered null to its signed score difference. Show which terms ca
                 save_json(self.base / "brief.json", dict(brief, source=s["project"]))
                 self.save()
             if not self.client:
-                ep = self.ws.endpoint(s["model"])
-                key = self.ws.key_for(
-                    ep.model,
-                    provider=ep.provider,
-                    protocol=ep.protocol,
-                    base_url=ep.base_url,
-                )
+                ep = self.ws.endpoint_for_run(s)
+                key = self.ws.key_for_endpoint(ep)
                 if not key:
                     raise advisor.ModelUnavailable("Configure the selected model key.")
                 self.client = advisor.open_model_client(advisor.model_client, key, ep)

@@ -637,6 +637,7 @@ def assist(ws, protocol):
         provider=ep.provider,
         protocol=ep.protocol,
         base_url=ep.base_url,
+        no_auth=ep.no_auth,
     )
     record = {
         "model": ws.config["model"],

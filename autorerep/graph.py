@@ -70,15 +70,16 @@ class Research:
         self.ws, self.kb = workspace, kb
         self.root = workspace.folder(run["id"])
         self.pause = pause or Event()
-        ep = workspace.endpoint(run["model"])
+        ep = workspace.endpoint_for_run(run)
         self.advisor = Advisor(
-            workspace.key_for(ep.model, provider=ep.provider, protocol=ep.protocol, base_url=ep.base_url),
+            workspace.key_for_endpoint(ep),
             ep.model,
             kb,
             client,
             provider=ep.provider,
             protocol=ep.protocol,
             base_url=ep.base_url,
+            no_auth=ep.no_auth,
         )
         self.started = None
 

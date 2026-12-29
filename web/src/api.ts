@@ -165,15 +165,25 @@ export interface SavedModel {
   provider: Provider
   protocol: Protocol
   base_url: string
+  no_auth?: boolean
   model: string
   label?: string
+}
+export interface PresetInfo {
+  provider: Provider
+  protocol: Protocol
+  base_url: string
+  default_model: string
+  models?: string[]
 }
 export interface Settings {
   connected: boolean
   provider?: Provider
   protocol?: Protocol
   base_url?: string
-  presets?: Record<string, {provider:Provider,protocol:Protocol,base_url:string,default_model:string}>
+  no_auth?: boolean
+  presets?: Record<string, PresetInfo>
+  protocol_defaults?: Record<Protocol, string>
   saved_models?: SavedModel[]
   model: string
   mode: Mode
@@ -255,16 +265,17 @@ export const api = {
   archive:(id:string,archived:boolean)=>request<void>('runs/'+encodeURIComponent(id),'PATCH',{archived}),
   remove: (id:string) => request<void>('runs/' + encodeURIComponent(id),'DELETE'),
   settings: (signal?:AbortSignal) => get<Settings>('settings',signal),
-  fetchModels: (payload:{model?:string,api_key?:string,provider?:Provider,protocol?:Protocol,base_url?:string}) =>
+  fetchModels: (payload:{model?:string,api_key?:string,provider?:Provider,protocol?:Protocol,base_url?:string,no_auth?:boolean}) =>
     request<{ok:boolean,models:string[],message:string}>('settings/models','POST',{
       ...(payload.model?.trim()?{model:payload.model.trim()}:{}),
       ...(payload.provider?{provider:payload.provider}:{}),
       ...(payload.protocol?{protocol:payload.protocol}:{}),
       ...(payload.base_url!==undefined?{base_url:payload.base_url.trim()}:{}),
+      ...(payload.no_auth!==undefined?{no_auth:payload.no_auth}:{}),
       ...(payload.api_key?.trim()?{api_key:payload.api_key.trim()}:{})
     }),
   checkSettings: (
-    modelOrPayload:string|{model:string,api_key?:string,provider?:Provider,protocol?:Protocol,base_url?:string},
+    modelOrPayload:string|{model:string,api_key?:string,provider?:Provider,protocol?:Protocol,base_url?:string,no_auth?:boolean},
     apiKey=''
   ) => {
     const payload=typeof modelOrPayload==='string'?{model:modelOrPayload,api_key:apiKey}:modelOrPayload
@@ -273,6 +284,7 @@ export const api = {
       ...(payload.provider?{provider:payload.provider}:{}),
       ...(payload.protocol?{protocol:payload.protocol}:{}),
       ...(payload.base_url!==undefined?{base_url:payload.base_url.trim()}:{}),
+      ...(payload.no_auth!==undefined?{no_auth:payload.no_auth}:{}),
       ...(payload.api_key?.trim()?{api_key:payload.api_key.trim()}:{})
     })
   },

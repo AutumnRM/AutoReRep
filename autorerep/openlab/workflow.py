@@ -61,7 +61,8 @@ def begin(ws, kb, spec, *, runtime=None, structured=False):
     spec.mode = "model"
     if spec.dataset == "digits_geometry":
         spec.goal = "diagnosis"
-    r = new_run(spec, ws.config["model"])
+    ep = ws.endpoint()
+    r = new_run(spec, ep.model, endpoint=ep)
     r["engine_version"] = "1.0"
     r["research"] = continuity.empty()
     r["evidence"] = []
@@ -257,20 +258,16 @@ class OpenResearch:
     def __init__(self, workspace, kb, run, pause=None, client=None):
         self.ws, self.kb, self.root = workspace, kb, workspace.folder(run["id"])
         self.pause = pause or Event()
-        ep = workspace.endpoint(run["model"])
+        ep = workspace.endpoint_for_run(run)
         self.agent = Scientist(
-            workspace.key_for(
-                ep.model,
-                provider=ep.provider,
-                protocol=ep.protocol,
-                base_url=ep.base_url,
-            ),
+            workspace.key_for_endpoint(ep),
             ep.model,
             kb,
             client,
             provider=ep.provider,
             protocol=ep.protocol,
             base_url=ep.base_url,
+            no_auth=ep.no_auth,
         )
         self.active = 0.0
 

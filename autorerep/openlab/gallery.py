@@ -378,7 +378,11 @@ def _context(g, audit, observations, task, review):
 def _curate(ws, context, model=None):
     model = model or ws.config["model"]
     ep = ws.endpoint(model) if hasattr(ws, "endpoint") else None
-    key = ws.key_for(model) if hasattr(ws, "key_for") else ws.key
+    key = (
+        ws.key_for_endpoint(ep)
+        if ep is not None and hasattr(ws, "key_for_endpoint")
+        else (ws.key_for(model) if hasattr(ws, "key_for") else ws.key)
+    )
     if not key:
         raise ModelUnavailable("尚未配置 模型服务，已保留原始样本。")
     scientist = Scientist(
@@ -388,6 +392,7 @@ def _curate(ws, context, model=None):
         provider=ep.provider if ep else None,
         protocol=ep.protocol if ep else None,
         base_url=ep.base_url if ep else None,
+        no_auth=ep.no_auth if ep else False,
     )
     record = {"usage": {"requests": 0, "tokens": 0}, "model": model}
     messages = [

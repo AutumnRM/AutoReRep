@@ -43,6 +43,7 @@ class SavedModel(BaseModel):
     provider: ProviderName
     protocol: ProtocolName
     base_url: str = Field(default="", max_length=300)
+    no_auth: bool = False
     model: str = Field(pattern=r"^[a-zA-Z0-9._:/@+-]{1,140}$")
     label: str | None = Field(default=None, max_length=80)
 
@@ -64,6 +65,7 @@ class Settings(BaseModel):
     provider: ProviderName | None = None
     protocol: ProtocolName | None = None
     base_url: str | None = Field(default=None, max_length=300)
+    no_auth: bool | None = None
     api_key: str | None = Field(default=None, repr=False)
     model: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9._:/@+-]{1,140}$")
     saved_models: list[SavedModel] | None = Field(default=None, max_length=30)
@@ -231,19 +233,16 @@ def _register_settings(app, ws, jobs):
             provider=data.provider,
             protocol=data.protocol,
             base_url=data.base_url,
+            no_auth=data.no_auth,
         )
-        key = data.api_key or ws.key_for(
-            ep.model,
-            provider=ep.provider,
-            protocol=ep.protocol,
-            base_url=ep.base_url,
-        )
+        key = data.api_key or ws.key_for_endpoint(ep)
         return list_models(
             key,
             provider=ep.provider,
             protocol=ep.protocol,
             base_url=ep.base_url,
             model=ep.model,
+            no_auth=ep.no_auth,
         )
 
     @app.post("/api/settings/check")
@@ -254,19 +253,16 @@ def _register_settings(app, ws, jobs):
             provider=data.provider,
             protocol=data.protocol,
             base_url=data.base_url,
+            no_auth=data.no_auth,
         )
-        key = data.api_key or ws.key_for(
-            ep.model,
-            provider=ep.provider,
-            protocol=ep.protocol,
-            base_url=ep.base_url,
-        )
+        key = data.api_key or ws.key_for_endpoint(ep)
         return check_model(
             key,
             ep.model,
             provider=ep.provider,
             protocol=ep.protocol,
             base_url=ep.base_url,
+            no_auth=ep.no_auth,
         )
 
     @app.put("/api/settings")

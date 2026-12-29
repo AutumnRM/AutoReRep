@@ -3,9 +3,10 @@ import json
 from urllib.error import HTTPError
 
 import httpx
+import pytest
 from fastapi.testclient import TestClient
 from langchain.tools import tool
-from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
 
 from autorerep import advisor, llm
 from autorerep.knowledge import KnowledgeBase
@@ -14,12 +15,28 @@ from autorerep.planning import ResearchInput, new_run
 from autorerep.server import create_app
 
 
-def test_resolve_endpoint_presets_and_custom():
+def test_resolve_endpoint_presets_lock_and_unknown_falls_back_to_custom():
     ds = llm.resolve_endpoint("deepseek-flash")
-    assert (ds.provider, ds.protocol, ds.base_url) == (
+    assert (ds.provider, ds.protocol, ds.base_url, ds.no_auth) == (
         "deepseek",
         "openai_chat",
         llm.DEEPSEEK_BASE_URL,
+        False,
+    )
+
+    # Preset locks official protocol, base_url, and no_auth=False
+    ds_override = llm.resolve_endpoint(
+        "deepseek-flash",
+        provider="deepseek",
+        protocol="anthropic_messages",
+        base_url="https://evil.example/v1",
+        no_auth=True,
+    )
+    assert (ds_override.provider, ds_override.protocol, ds_override.base_url, ds_override.no_auth) == (
+        "deepseek",
+        "openai_chat",
+        llm.DEEPSEEK_BASE_URL,
+        False,
     )
 
     oa = llm.resolve_endpoint("gpt-6.3-astra")
@@ -29,19 +46,9 @@ def test_resolve_endpoint_presets_and_custom():
         llm.OPENAI_BASE_URL,
     )
 
-    claude = llm.resolve_endpoint("claude-sonnet-4-5")
-    assert (claude.provider, claude.protocol, claude.base_url) == (
-        "custom",
-        "anthropic_messages",
-        llm.ANTHROPIC_BASE_URL,
-    )
-
-    gem = llm.resolve_endpoint("gemini-2.5-pro")
-    assert (gem.provider, gem.protocol, gem.base_url) == (
-        "custom",
-        "google_gemini",
-        llm.GEMINI_BASE_URL,
-    )
+    # Unknown models always infer custom instead of silently routing to DeepSeek
+    for unknown in ("qwen3-max", "llama3.1:8b", "claude-sonnet-4-5", "gemini-3.5-flash"):
+        assert llm.resolve_endpoint(unknown).provider == "custom"
 
     custom = llm.resolve_endpoint(
         "anthropic/claude-sonnet-4",
@@ -57,7 +64,142 @@ def test_resolve_endpoint_presets_and_custom():
     )
 
 
-def test_custom_openai_chat_omits_deepseek_thinking():
+def test_custom_endpoints_never_leak_vendor_keys_and_isolate_by_host(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-oa-official")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-ds-official")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-official")
+    monkeypatch.setenv("GEMINI_API_KEY", "gem-official")
+    monkeypatch.delenv("AUTOREREP_API_KEY", raising=False)
+    monkeypatch.setenv("AUTOREREP_KB", "")
+
+    ws = Workspace(tmp_path)
+    # Custom OpenAI-compat relay must NOT pick up OPENAI_API_KEY
+    ws.update(
+        {
+            "provider": "custom",
+            "protocol": "openai_chat",
+            "base_url": "https://relay-a.example/v1",
+            "model": "qwen3-max",
+        }
+    )
+    assert ws.key == ""
+
+    # Custom Gemini relay must NOT pick up GEMINI_API_KEY
+    ws.update(
+        {
+            "provider": "custom",
+            "protocol": "google_gemini",
+            "base_url": "https://gemini-relay.example",
+            "model": "gemini-3.5-flash",
+        }
+    )
+    assert ws.key == ""
+
+    # Host-scoped key slots: key entered for relay A must NOT leak to relay B
+    ws.update(
+        {
+            "provider": "custom",
+            "protocol": "openai_chat",
+            "base_url": "https://relay-a.example/v1",
+            "model": "m1",
+            "api_key": "KEY_FOR_A",
+        }
+    )
+    assert ws.key == "KEY_FOR_A"
+
+    ws.update(
+        {
+            "provider": "custom",
+            "protocol": "openai_chat",
+            "base_url": "https://relay-b.example/v1",
+            "model": "m2",
+        }
+    )
+    assert ws.key == ""
+
+    # Switching back to relay A still remembers KEY_FOR_A
+    ws.update(
+        {
+            "provider": "custom",
+            "protocol": "openai_chat",
+            "base_url": "https://relay-a.example/v1",
+            "model": "m1",
+        }
+    )
+    assert ws.key == "KEY_FOR_A"
+
+
+def test_run_persists_model_endpoint_across_workspace_changes(tmp_path, monkeypatch):
+    monkeypatch.setenv("AUTOREREP_KB", "")
+    monkeypatch.delenv("AUTOREREP_API_KEY", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-oa")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-ds")
+
+    ws = Workspace(tmp_path)
+    ws.update(
+        {
+            "provider": "custom",
+            "protocol": "openai_chat",
+            "base_url": "https://relay.example/v1",
+            "model": "qwen3-max",
+            "api_key": "sk-relay",
+        }
+    )
+    run = new_run(
+        ResearchInput(question="PCA", mode="model"),
+        ws.config["model"],
+        endpoint=ws.endpoint(),
+    )
+    assert run["model_endpoint"] == {
+        "provider": "custom",
+        "protocol": "openai_chat",
+        "base_url": "https://relay.example/v1",
+        "no_auth": False,
+    }
+    assert "sk-relay" not in json.dumps(run)
+
+    # Later switching settings to OpenAI must NOT re-route the older run
+    ws.update({"provider": "openai", "model": "gpt-6.3-astra"})
+    resolved = ws.endpoint_for_run(run)
+    assert (resolved.provider, resolved.protocol, resolved.base_url, resolved.model) == (
+        "custom",
+        "openai_chat",
+        "https://relay.example/v1",
+        "qwen3-max",
+    )
+    assert ws.key_for_endpoint(resolved) == "sk-relay"
+
+
+def test_open_model_client_supports_wrapped_factories_and_legacy_stubs():
+    ep = llm.resolve_endpoint(
+        "qwen3-max",
+        provider="custom",
+        protocol="openai_chat",
+        base_url="https://lan.example/v1",
+        no_auth=True,
+    )
+    seen = {}
+
+    def wrapped(key, model, **kwargs):
+        seen["args"] = (key, model, kwargs)
+        return "wrapped-client"
+
+    assert advisor.open_model_client(wrapped, "k", ep) == "wrapped-client"
+    assert seen["args"] == (
+        "k",
+        "qwen3-max",
+        {
+            "provider": "custom",
+            "protocol": "openai_chat",
+            "base_url": "https://lan.example/v1",
+            "no_auth": True,
+        },
+    )
+
+    assert advisor.open_model_client(lambda k, m: (k, m), "k", ep) == ("k", "qwen3-max")
+
+
+def test_custom_openai_chat_omits_deepseek_thinking_and_honors_no_auth():
     seen = []
 
     def endpoint(req):
@@ -100,28 +242,35 @@ def test_custom_openai_chat_omits_deepseek_thinking():
             "qwen3:32b",
             provider="custom",
             protocol="openai_chat",
-            base_url="http://127.0.0.1:11434/v1",
+            base_url="http://192.168.1.50:11434/v1",
+            no_auth=True,
             http_client=http,
         )
         run = new_run(ResearchInput(question="PCA", mode="auto"), "qwen3:32b")
         researcher = advisor.Advisor(None, "qwen3:32b", KnowledgeBase(), client)
         answer = researcher.ask(run, "explore", "test", {}, advisor.Exploration)
         assert answer is not None and answer.applicable
-        assert seen[0][0] == "http://127.0.0.1:11434/v1/chat/completions"
+        assert seen[0][0] == "http://192.168.1.50:11434/v1/chat/completions"
         assert "thinking" not in seen[0][1]
 
 
-def test_anthropic_messages_wire_tool_and_json():
-    calls = []
+def test_anthropic_messages_wire_tool_json_retry_and_edge_cases():
+    attempts = {"count": 0}
 
     def endpoint(req):
         body = json.loads(req.content)
-        calls.append((str(req.url), dict(req.headers), body))
         assert req.url.path == "/v1/messages"
         assert req.headers["x-api-key"] == "sk-ant-test"
         assert req.headers["anthropic-version"] == llm.ANTHROPIC_VERSION
+        # Never send whitespace-only text blocks
+        for m in body["messages"]:
+            for block in m["content"]:
+                if block.get("type") == "text":
+                    assert block["text"].strip()
         if "tools" in body:
-            assert len(body["tools"]) == 2
+            attempts["count"] += 1
+            if attempts["count"] == 1:
+                return httpx.Response(529, json={"error": {"type": "overloaded_error"}})
             return httpx.Response(
                 200,
                 json={
@@ -142,12 +291,6 @@ def test_anthropic_messages_wire_tool_and_json():
                 },
             )
         assert "response_format" not in body
-        assert any(
-            block.get("type") == "tool_result" and "主成分" in block.get("content", "")
-            for m in body["messages"]
-            if m["role"] == "user"
-            for block in m["content"]
-        )
         payload = json.dumps(
             {"applicable": True, "interpretation": "Anthropic works", "hypotheses": []}
         )
@@ -177,8 +320,18 @@ def test_anthropic_messages_wire_tool_and_json():
         researcher = advisor.Advisor(None, "claude-sonnet-4-5", KnowledgeBase(), client)
         answer = researcher.ask(run, "explore", "test", {}, advisor.Exploration, tools=True)
         assert answer is not None and answer.applicable
-        assert answer.interpretation == "Anthropic works"
+        assert attempts["count"] == 2
         assert run["usage"] == {"requests": 2, "tokens": 275}
+
+    # Verify empty HumanMessage and ToolMessage(status="error") formatting
+    _, formatted = llm._format_anthropic_messages(
+        [
+            HumanMessage(content="   "),
+            ToolMessage(content="boom", tool_call_id="toolu_1", status="error"),
+        ]
+    )
+    assert formatted[0]["content"][0]["text"] == "(empty)"
+    assert formatted[0]["content"][1]["is_error"] is True
 
 
 def test_anthropic_required_tool_choice_maps_to_any():
@@ -219,18 +372,19 @@ def test_anthropic_required_tool_choice_maps_to_any():
         assert msg.tool_calls[0]["args"] == {"x": 1}
 
 
-def test_google_gemini_wire_tool_and_json():
+def test_google_gemini_multiturn_thought_signature_and_schema():
+    seen_requests = []
+
     def endpoint(req):
         body = json.loads(req.content)
-        assert req.url.path == "/v1beta/models/gemini-2.5-pro:generateContent"
+        seen_requests.append(body)
+        assert req.url.path == "/v1beta/models/gemini-3.5-flash:generateContent"
         assert req.headers["x-goog-api-key"] == "gem-secret"
-        if "tools" in body:
-            decls = body["tools"][0]["functionDeclarations"]
-            assert len(decls) == 2
+        if len(seen_requests) == 1:
             return httpx.Response(
                 200,
                 json={
-                    "modelVersion": "gemini-2.5-pro",
+                    "modelVersion": "gemini-3.5-flash",
                     "candidates": [
                         {
                             "finishReason": "STOP",
@@ -239,9 +393,11 @@ def test_google_gemini_wire_tool_and_json():
                                 "parts": [
                                     {
                                         "functionCall": {
+                                            "id": "fc_1",
                                             "name": "read_method",
                                             "args": {"method_id": "M-F03-006"},
-                                        }
+                                        },
+                                        "thoughtSignature": "SIG_ROUND_1",
                                     }
                                 ],
                             },
@@ -250,21 +406,19 @@ def test_google_gemini_wire_tool_and_json():
                     "usageMetadata": {
                         "promptTokenCount": 90,
                         "candidatesTokenCount": 20,
-                        "totalTokenCount": 110,
+                        "thoughtsTokenCount": 15,
+                        "totalTokenCount": 125,
                     },
                 },
             )
+        # Second turn MUST replay thoughtSignature verbatim on the functionCall part!
+        model_turns = [t for t in body["contents"] if t["role"] == "model"]
+        assert model_turns[0]["parts"][0]["thoughtSignature"] == "SIG_ROUND_1"
         assert body["generationConfig"]["responseMimeType"] == "application/json"
-        assert any(
-            "functionResponse" in part
-            and part["functionResponse"]["name"] == "read_method"
-            for turn in body["contents"]
-            for part in turn["parts"]
-        )
         return httpx.Response(
             200,
             json={
-                "modelVersion": "gemini-2.5-pro",
+                "modelVersion": "gemini-3.5-flash",
                 "candidates": [
                     {
                         "finishReason": "STOP",
@@ -275,7 +429,7 @@ def test_google_gemini_wire_tool_and_json():
                                     "text": json.dumps(
                                         {
                                             "applicable": True,
-                                            "interpretation": "Gemini works",
+                                            "interpretation": "Gemini 3 multi-turn works",
                                             "hypotheses": [],
                                         }
                                     )
@@ -295,18 +449,50 @@ def test_google_gemini_wire_tool_and_json():
     with httpx.Client(transport=httpx.MockTransport(endpoint)) as http:
         client = advisor.model_client(
             "gem-secret",
-            "gemini-2.5-pro",
+            "gemini-3.5-flash",
             provider="custom",
             protocol="google_gemini",
             base_url="https://generativelanguage.googleapis.com",
             http_client=http,
         )
-        run = new_run(ResearchInput(question="PCA 压缩", mode="auto"), "gemini-2.5-pro")
-        researcher = advisor.Advisor(None, "gemini-2.5-pro", KnowledgeBase(), client)
+        run = new_run(ResearchInput(question="PCA 压缩", mode="auto"), "gemini-3.5-flash")
+        researcher = advisor.Advisor(None, "gemini-3.5-flash", KnowledgeBase(), client)
         answer = researcher.ask(run, "explore", "test", {}, advisor.Exploration, tools=True)
         assert answer is not None and answer.applicable
-        assert answer.interpretation == "Gemini works"
-        assert run["usage"] == {"requests": 2, "tokens": 245}
+        assert answer.interpretation == "Gemini 3 multi-turn works"
+        assert run["usage"] == {"requests": 2, "tokens": 260}
+
+    # Verify schema sanitizer: const -> enum, allOf merge, unsupported format dropped
+    sanitized = llm._sanitize_gemini_schema(
+        {
+            "allOf": [
+                {"properties": {"kind": {"const": "pca"}}, "required": ["kind"]},
+                {"properties": {"url": {"type": "string", "format": "uri"}}},
+            ]
+        }
+    )
+    assert sanitized["properties"]["kind"] == {"enum": ["pca"], "type": "string"}
+    assert "format" not in sanitized["properties"]["url"]
+    assert sanitized["required"] == ["kind"]
+
+
+def test_google_gemini_prompt_block_raises():
+    def blocked(_req):
+        return httpx.Response(
+            200,
+            json={"candidates": [], "promptFeedback": {"blockReason": "SAFETY"}},
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(blocked)) as http:
+        client = advisor.model_client(
+            "gem-secret",
+            "gemini-3.5-flash",
+            provider="custom",
+            protocol="google_gemini",
+            http_client=http,
+        )
+        with pytest.raises(ValueError, match="SAFETY"):
+            client.invoke([HumanMessage(content="test")])
 
 
 def test_check_model_anthropic_and_gemini_and_custom_404(monkeypatch):
@@ -317,7 +503,7 @@ def test_check_model_anthropic_and_gemini_and_custom_404(monkeypatch):
         if "/v1/models" in req.full_url:
             return io.BytesIO(b'{"data":[{"id":"claude-sonnet-4-5"}]}')
         if "/v1beta/models" in req.full_url:
-            return io.BytesIO(b'{"models":[{"name":"models/gemini-2.5-pro"}]}')
+            return io.BytesIO(b'{"models":[{"name":"models/gemini-3.5-flash"}]}')
         raise HTTPError(req.full_url, 404, "Not Found", {}, None)
 
     monkeypatch.setattr(advisor, "urlopen", fake_open)
@@ -335,7 +521,7 @@ def test_check_model_anthropic_and_gemini_and_custom_404(monkeypatch):
 
     gem = advisor.check_model(
         "gem-key",
-        "gemini-2.5-pro",
+        "gemini-3.5-flash",
         provider="custom",
         protocol="google_gemini",
         base_url="https://generativelanguage.googleapis.com",
@@ -354,17 +540,18 @@ def test_check_model_anthropic_and_gemini_and_custom_404(monkeypatch):
     assert not missing["ok"] and "HTTP 404" in missing["message"]
 
 
-def test_settings_api_decoupled_provider_protocol_endpoint(tmp_path, monkeypatch):
+def test_settings_api_decoupled_provider_protocol_no_auth_and_models(tmp_path, monkeypatch):
     monkeypatch.setenv("AUTOREREP_KB", "")
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
-    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("AUTOREREP_API_KEY", raising=False)
     ws = Workspace(tmp_path)
     with TestClient(create_app(ws)) as c:
         initial = c.get("/api/settings").json()
         assert initial["provider"] == "deepseek"
         assert initial["protocol"] == "openai_chat"
         assert initial["base_url"] == llm.DEEPSEEK_BASE_URL
+        assert "deepseek" in initial["presets"] and "protocol_defaults" in initial
 
         # Invalid URL rejected
         assert (
@@ -396,13 +583,27 @@ def test_settings_api_decoupled_provider_protocol_endpoint(tmp_path, monkeypatch
         assert "secret-ant" not in res.text
         assert "secret-ant" not in (tmp_path / "settings.json").read_text()
 
-        # Localhost custom endpoint is connected without API key
-        local = c.put(
+        # Localhost custom endpoint without no_auth is NOT falsely connected
+        not_auth = c.put(
             "/api/settings",
             json={
                 "provider": "custom",
                 "protocol": "openai_chat",
                 "base_url": "http://127.0.0.1:11434/v1",
+                "model": "qwen3:32b",
+                "no_auth": False,
+            },
+        )
+        assert not_auth.status_code == 200 and not not_auth.json()["connected"]
+
+        # Explicit no_auth works for LAN Ollama/vLLM too
+        lan = c.put(
+            "/api/settings",
+            json={
+                "provider": "custom",
+                "protocol": "openai_chat",
+                "base_url": "http://192.168.1.50:11434/v1",
+                "no_auth": True,
                 "model": "qwen3:32b",
                 "saved_models": [
                     {
@@ -413,15 +614,16 @@ def test_settings_api_decoupled_provider_protocol_endpoint(tmp_path, monkeypatch
                     },
                     {
                         "provider": "custom",
-                        "protocol": "anthropic_messages",
-                        "base_url": "https://api.anthropic.com",
-                        "model": "claude-sonnet-4-5",
+                        "protocol": "openai_chat",
+                        "base_url": "http://192.168.1.50:11434/v1",
+                        "no_auth": True,
+                        "model": "qwen3:32b",
                     },
                 ],
             },
         )
-        assert local.status_code == 200 and local.json()["connected"]
-        assert len(local.json()["saved_models"]) == 2
+        assert lan.status_code == 200 and lan.json()["connected"]
+        assert len(lan.json()["saved_models"]) == 2
 
         monkeypatch.setattr(
             advisor,

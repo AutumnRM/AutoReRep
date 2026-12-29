@@ -81,8 +81,9 @@ export function provider(value:string, explicit?:string, protocol?:string){
   return 'Custom'
  }
  const clean=value.trim().toLowerCase()
- if(clean.startsWith('deepseek-'))return 'DeepSeek'
+ if(clean.startsWith('deepseek'))return 'DeepSeek'
+ if(clean.startsWith('gpt-')||clean.startsWith('o1')||clean.startsWith('o3')||clean.startsWith('o4'))return 'OpenAI'
  if(clean.startsWith('claude-'))return 'Anthropic'
  if(clean.startsWith('gemini-')||clean.startsWith('models/gemini-'))return 'Google Gemini'
- return 'OpenAI'
+ return 'Custom'
 }

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass
+from time import sleep
 from typing import Any, Literal
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -44,6 +45,7 @@ OPENAI_BASE_URL = "https://api.openai.com/v1"
 ANTHROPIC_BASE_URL = "https://api.anthropic.com"
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com"
 ANTHROPIC_VERSION = "2023-06-01"
+NO_AUTH_SENTINEL = "no-auth"
 
 PROTOCOL_DEFAULTS: dict[ProtocolName, str] = {
     "openai_chat": OPENAI_BASE_URL,
@@ -52,22 +54,32 @@ PROTOCOL_DEFAULTS: dict[ProtocolName, str] = {
     "google_gemini": GEMINI_BASE_URL,
 }
 
-PRESETS: dict[str, dict[str, str]] = {
+PRESETS: dict[str, dict[str, Any]] = {
     "deepseek": {
         "provider": "deepseek",
         "protocol": "openai_chat",
         "base_url": DEEPSEEK_BASE_URL,
         "default_model": "deepseek-flash",
+        "models": ["deepseek-flash", "deepseek-v4-pro"],
     },
     "openai": {
         "provider": "openai",
         "protocol": "openai_responses",
         "base_url": OPENAI_BASE_URL,
         "default_model": "gpt-6.3-astra",
+        "models": [
+            "gpt-6.3-astra",
+            "gpt-6.2-sol",
+            "gpt-6.2-terra",
+            "gpt-6-luna",
+            "gpt-5.6-luna",
+        ],
     },
 }
 
 _FENCE_RE = re.compile(r"^\s*```(?:json)?\s*\n?(.*?)\n?\s*```\s*$", re.S | re.I)
+_RETRYABLE_STATUS = frozenset({429, 500, 502, 503, 504, 529})
+_GEMINI_ALLOWED_FORMATS = frozenset({"enum", "date-time", "float", "double", "int32", "int64"})
 
 
 @dataclass(frozen=True)
@@ -76,10 +88,23 @@ class ModelEndpoint:
     protocol: ProtocolName
     base_url: str
     model: str
+    no_auth: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "provider": self.provider,
+            "protocol": self.protocol,
+            "base_url": self.base_url,
+            "no_auth": self.no_auth,
+        }
 
 
 def is_openai_model(model: str) -> bool:
     return model.strip().startswith(("gpt-", "o1", "o3", "o4"))
+
+
+def is_deepseek_model(model: str) -> bool:
+    return model.strip().lower().startswith("deepseek")
 
 
 def is_anthropic_model(model: str) -> bool:
@@ -94,9 +119,9 @@ def is_gemini_model(model: str) -> bool:
 def infer_provider(model: str) -> ProviderName:
     if is_openai_model(model):
         return "openai"
-    if is_anthropic_model(model) or is_gemini_model(model):
-        return "custom"
-    return "deepseek"
+    if is_deepseek_model(model):
+        return "deepseek"
+    return "custom"
 
 
 def infer_protocol(model: str, provider: str | None = None) -> ProtocolName:
@@ -115,7 +140,7 @@ def infer_protocol(model: str, provider: str | None = None) -> ProtocolName:
 
 def default_base_url(provider: ProviderName, protocol: ProtocolName) -> str:
     if provider in PRESETS:
-        return PRESETS[provider]["base_url"]
+        return str(PRESETS[provider]["base_url"])
     return PROTOCOL_DEFAULTS[protocol]
 
 
@@ -125,28 +150,37 @@ def resolve_endpoint(
     provider: str | None = None,
     protocol: str | None = None,
     base_url: str | None = None,
+    no_auth: bool | None = None,
 ) -> ModelEndpoint:
     clean_model = (model or "").strip()
     resolved_provider: ProviderName = (
         provider if provider in PROVIDERS else infer_provider(clean_model)
     )
     if resolved_provider in PRESETS:
+        # Presets lock protocol, official base URL, and require vendor credentials.
         preset = PRESETS[resolved_provider]
-        resolved_protocol: ProtocolName = (
-            protocol if protocol in PROTOCOLS else preset["protocol"]  # type: ignore[assignment]
+        return ModelEndpoint(
+            provider=resolved_provider,
+            protocol=preset["protocol"],
+            base_url=str(preset["base_url"]).rstrip("/"),
+            model=clean_model,
+            no_auth=False,
         )
-        resolved_url = (base_url or "").strip() or preset["base_url"]
-    else:
-        resolved_protocol = (
-            protocol if protocol in PROTOCOLS else infer_protocol(clean_model, "custom")
-        )
-        resolved_url = (base_url or "").strip() or PROTOCOL_DEFAULTS[resolved_protocol]
+    resolved_protocol: ProtocolName = (
+        protocol if protocol in PROTOCOLS else infer_protocol(clean_model, "custom")
+    )
+    resolved_url = (base_url or "").strip() or PROTOCOL_DEFAULTS[resolved_protocol]
     return ModelEndpoint(
-        provider=resolved_provider,
+        provider="custom",
         protocol=resolved_protocol,
         base_url=resolved_url.rstrip("/"),
         model=clean_model,
+        no_auth=bool(no_auth),
     )
+
+
+def endpoint_host(base_url: str) -> str:
+    return (urlsplit(base_url).netloc or "").lower()
 
 
 def is_deepseek_endpoint(endpoint: ModelEndpoint) -> bool:
@@ -155,30 +189,22 @@ def is_deepseek_endpoint(endpoint: ModelEndpoint) -> bool:
     if endpoint.provider == "deepseek":
         return True
     host = (urlsplit(endpoint.base_url).hostname or "").lower()
-    return host.endswith("deepseek.com")
+    return host == "api.deepseek.com" or host.endswith(".deepseek.com")
 
 
-def is_local_endpoint(base_url: str) -> bool:
-    host = (urlsplit(base_url).hostname or "").lower()
-    return host in {"127.0.0.1", "localhost", "::1"}
-
-
-def env_key_names(provider: ProviderName, protocol: ProtocolName) -> tuple[str, ...]:
-    if provider == "deepseek":
+def env_key_names(endpoint: ModelEndpoint) -> tuple[str, ...]:
+    """Never leak official vendor keys to custom or third-party endpoints."""
+    host = (urlsplit(endpoint.base_url).hostname or "").lower()
+    if endpoint.provider == "deepseek" and host == "api.deepseek.com":
         return ("DEEPSEEK_API_KEY", "DS_APIKEY")
-    if provider == "openai":
+    if endpoint.provider == "openai" and host == "api.openai.com":
         return ("OPENAI_API_KEY",)
-    if protocol == "anthropic_messages":
-        return ("AUTOREREP_API_KEY", "ANTHROPIC_API_KEY")
-    if protocol == "google_gemini":
-        return ("AUTOREREP_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY")
-    return ("AUTOREREP_API_KEY", "OPENAI_API_KEY", "DEEPSEEK_API_KEY")
+    return ("AUTOREREP_API_KEY",)
 
 
-def key_slot(provider: ProviderName, protocol: ProtocolName) -> str:
-    if provider in PRESETS:
-        return provider
-    return f"custom:{protocol}"
+def key_slot(endpoint: ModelEndpoint) -> str:
+    """Scope credentials by provider, protocol, and normalized host:port."""
+    return f"{endpoint.provider}|{endpoint.protocol}|{endpoint_host(endpoint.base_url)}"
 
 
 def _strip_json_fence(text: str) -> str:
@@ -225,30 +251,81 @@ def _gemini_model_path(model: str) -> str:
     return clean if clean.startswith("models/") else f"models/{clean}"
 
 
+def _json_type_of(value: Any) -> str | None:
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, int):
+        return "integer"
+    if isinstance(value, float):
+        return "number"
+    if isinstance(value, str):
+        return "string"
+    if isinstance(value, list):
+        return "array"
+    if isinstance(value, dict):
+        return "object"
+    return None
+
+
 def _sanitize_gemini_schema(schema: Any) -> Any:
     if not isinstance(schema, dict):
         return schema
+    working = dict(schema)
+
+    # Merge allOf sub-schemas into a single object schema when possible.
+    if "allOf" in working and isinstance(working["allOf"], list):
+        sub_schemas = working.pop("allOf")
+        merged_props: dict[str, Any] = dict(working.get("properties") or {})
+        merged_req: list[str] = list(working.get("required") or [])
+        for branch in sub_schemas:
+            if not isinstance(branch, dict):
+                continue
+            for k, v in branch.items():
+                if k == "properties" and isinstance(v, dict):
+                    merged_props.update(v)
+                elif k == "required" and isinstance(v, list):
+                    for item in v:
+                        if item not in merged_req:
+                            merged_req.append(item)
+                elif k not in working:
+                    working[k] = v
+        if merged_props:
+            working["properties"] = merged_props
+            working.setdefault("type", "object")
+        if merged_req:
+            working["required"] = merged_req
+
     cleaned: dict[str, Any] = {}
     nullable = False
-    if "anyOf" in schema and isinstance(schema["anyOf"], list):
+    if "anyOf" in working and isinstance(working["anyOf"], list):
         non_null = []
-        for branch in schema["anyOf"]:
+        for branch in working["anyOf"]:
             if isinstance(branch, dict) and branch.get("type") == "null":
                 nullable = True
             else:
                 non_null.append(branch)
         if len(non_null) == 1 and isinstance(non_null[0], dict):
             merged = {
-                k: v for k, v in schema.items() if k not in {"anyOf", "default", "title", "$schema"}
+                k: v for k, v in working.items() if k not in {"anyOf", "default", "title", "$schema"}
             }
             merged.update(non_null[0])
             result = _sanitize_gemini_schema(merged)
             if nullable and isinstance(result, dict):
                 result["nullable"] = True
             return result
-    skip = {"additionalProperties", "$schema", "title", "default", "examples", "const"}
-    for key, value in schema.items():
+
+    skip = {"additionalProperties", "$schema", "title", "default", "examples"}
+    for key, value in working.items():
         if key in skip:
+            continue
+        if key == "const":
+            cleaned["enum"] = [value]
+            if "type" not in working and (inferred := _json_type_of(value)):
+                cleaned["type"] = inferred
+            continue
+        if key == "format":
+            if isinstance(value, str) and value in _GEMINI_ALLOWED_FORMATS:
+                cleaned["format"] = value
             continue
         if key == "type" and isinstance(value, list):
             non_null = [t for t in value if t != "null"]
@@ -295,11 +372,15 @@ def _format_anthropic_messages(
                 system_parts.append(text)
         elif isinstance(msg, HumanMessage):
             text = _message_text(msg.content)
-            append_turn("user", [{"type": "text", "text": text or " "}])
+            # Anthropic rejects whitespace-only text blocks.
+            if text.strip():
+                append_turn("user", [{"type": "text", "text": text}])
+            elif not formatted or formatted[-1]["role"] != "user":
+                append_turn("user", [{"type": "text", "text": "(empty)"}])
         elif isinstance(msg, AIMessage):
             blocks: list[dict[str, Any]] = []
             text = _message_text(msg.content)
-            if text:
+            if text.strip():
                 blocks.append({"type": "text", "text": text})
             for call in msg.tool_calls or []:
                 blocks.append(
@@ -312,19 +393,17 @@ def _format_anthropic_messages(
                 )
             append_turn("assistant", blocks)
         elif isinstance(msg, ToolMessage):
-            append_turn(
-                "user",
-                [
-                    {
-                        "type": "tool_result",
-                        "tool_use_id": msg.tool_call_id,
-                        "content": _message_text(msg.content),
-                    }
-                ],
-            )
+            block: dict[str, Any] = {
+                "type": "tool_result",
+                "tool_use_id": msg.tool_call_id,
+                "content": _message_text(msg.content),
+            }
+            if getattr(msg, "status", None) == "error":
+                block["is_error"] = True
+            append_turn("user", [block])
         else:
             text = _message_text(msg.content)
-            if text:
+            if text.strip():
                 append_turn("user", [{"type": "text", "text": text}])
 
     if json_mode:
@@ -356,24 +435,30 @@ def _format_gemini_messages(
                 system_parts.append(text)
         elif isinstance(msg, HumanMessage):
             text = _message_text(msg.content)
-            append_turn("user", [{"text": text or " "}])
+            if text:
+                append_turn("user", [{"text": text}])
+            elif not contents or contents[-1]["role"] != "user":
+                append_turn("user", [{"text": "(empty)"}])
         elif isinstance(msg, AIMessage):
             parts: list[dict[str, Any]] = []
             text = _message_text(msg.content)
             if text:
                 parts.append({"text": text})
+            signatures = (msg.additional_kwargs or {}).get("gemini_thought_signatures") or {}
             for call in msg.tool_calls or []:
                 cid = call.get("id") or ""
                 if cid:
                     tool_names[cid] = call["name"]
-                parts.append(
-                    {
-                        "functionCall": {
-                            "name": call["name"],
-                            "args": call.get("args") if isinstance(call.get("args"), dict) else {},
-                        }
+                fc_part: dict[str, Any] = {
+                    "functionCall": {
+                        "name": call["name"],
+                        "args": call.get("args") if isinstance(call.get("args"), dict) else {},
                     }
-                )
+                }
+                sig = signatures.get(cid) or call.get("thought_signature")
+                if isinstance(sig, str) and sig:
+                    fc_part["thoughtSignature"] = sig
+                parts.append(fc_part)
             append_turn("model", parts)
         elif isinstance(msg, ToolMessage):
             name = msg.name or tool_names.get(msg.tool_call_id) or "tool"
@@ -402,16 +487,52 @@ def _format_gemini_messages(
     return "\n\n".join(system_parts), contents
 
 
+def _post_with_retry(
+    url: str,
+    payload: dict[str, Any],
+    headers: dict[str, str],
+    *,
+    timeout: float,
+    max_retries: int,
+    http_client: httpx.Client | None,
+) -> dict[str, Any]:
+    def send_once(client: httpx.Client) -> dict[str, Any]:
+        res = client.post(url, json=payload, headers=headers, timeout=timeout)
+        res.raise_for_status()
+        return res.json()
+
+    attempts = max(0, max_retries) + 1
+    for attempt in range(attempts):
+        try:
+            if http_client is not None:
+                return send_once(http_client)
+            with httpx.Client(timeout=timeout) as client:
+                return send_once(client)
+        except httpx.HTTPStatusError as exc:
+            if attempt + 1 < attempts and exc.response.status_code in _RETRYABLE_STATUS:
+                sleep(0.6 * (attempt + 1))
+                continue
+            raise
+        except httpx.TransportError:
+            if attempt + 1 < attempts:
+                sleep(0.6 * (attempt + 1))
+                continue
+            raise
+    raise RuntimeError("Unreachable retry state")
+
+
 class AnthropicMessagesChatModel(BaseChatModel):
     """Minimal LangChain ChatModel over Anthropic Messages API (/v1/messages)."""
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
     model: str
-    api_key: str
+    api_key: str = ""
     base_url: str = ANTHROPIC_BASE_URL
+    no_auth: bool = False
     timeout: float = 180.0
-    max_tokens: int = 8192
+    max_retries: int = 1
+    max_tokens: int = 4096
     anthropic_version: str = ANTHROPIC_VERSION
     http_client: httpx.Client | None = Field(default=None, exclude=True)
 
@@ -445,18 +566,19 @@ class AnthropicMessagesChatModel(BaseChatModel):
     def _post(self, payload: dict[str, Any], timeout: float) -> dict[str, Any]:
         url = _anthropic_url(self.base_url, "messages")
         headers = {
-            "x-api-key": self.api_key,
             "anthropic-version": self.anthropic_version,
             "content-type": "application/json",
         }
-        if self.http_client is not None:
-            res = self.http_client.post(url, json=payload, headers=headers, timeout=timeout)
-            res.raise_for_status()
-            return res.json()
-        with httpx.Client(timeout=timeout) as client:
-            res = client.post(url, json=payload, headers=headers)
-            res.raise_for_status()
-            return res.json()
+        if self.api_key and not self.no_auth:
+            headers["x-api-key"] = self.api_key
+        return _post_with_retry(
+            url,
+            payload,
+            headers,
+            timeout=timeout,
+            max_retries=self.max_retries,
+            http_client=self.http_client,
+        )
 
     def _generate(
         self,
@@ -468,10 +590,11 @@ class AnthropicMessagesChatModel(BaseChatModel):
         tools = kwargs.get("tools")
         tool_choice = kwargs.get("tool_choice")
         response_format = kwargs.get("response_format")
-        json_mode = isinstance(response_format, dict) and response_format.get("type") in {
-            "json_object",
-            "json_schema",
-        } and not tools
+        json_mode = (
+            isinstance(response_format, dict)
+            and response_format.get("type") in {"json_object", "json_schema"}
+            and not tools
+        )
         system_text, formatted_messages = _format_anthropic_messages(
             messages, json_mode=json_mode
         )
@@ -544,9 +667,11 @@ class GoogleGeminiChatModel(BaseChatModel):
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
     model: str
-    api_key: str
+    api_key: str = ""
     base_url: str = GEMINI_BASE_URL
+    no_auth: bool = False
     timeout: float = 180.0
+    max_retries: int = 1
     http_client: httpx.Client | None = Field(default=None, exclude=True)
 
     @property
@@ -579,18 +704,17 @@ class GoogleGeminiChatModel(BaseChatModel):
     def _post(self, payload: dict[str, Any], timeout: float) -> dict[str, Any]:
         root = _gemini_root(self.base_url)
         url = f"{root}/{_gemini_model_path(self.model)}:generateContent"
-        headers = {
-            "x-goog-api-key": self.api_key,
-            "content-type": "application/json",
-        }
-        if self.http_client is not None:
-            res = self.http_client.post(url, json=payload, headers=headers, timeout=timeout)
-            res.raise_for_status()
-            return res.json()
-        with httpx.Client(timeout=timeout) as client:
-            res = client.post(url, json=payload, headers=headers)
-            res.raise_for_status()
-            return res.json()
+        headers = {"content-type": "application/json"}
+        if self.api_key and not self.no_auth:
+            headers["x-goog-api-key"] = self.api_key
+        return _post_with_retry(
+            url,
+            payload,
+            headers,
+            timeout=timeout,
+            max_retries=self.max_retries,
+            http_client=self.http_client,
+        )
 
     def _generate(
         self,
@@ -602,10 +726,11 @@ class GoogleGeminiChatModel(BaseChatModel):
         tools = kwargs.get("tools")
         tool_choice = kwargs.get("tool_choice")
         response_format = kwargs.get("response_format")
-        json_mode = isinstance(response_format, dict) and response_format.get("type") in {
-            "json_object",
-            "json_schema",
-        } and not tools
+        json_mode = (
+            isinstance(response_format, dict)
+            and response_format.get("type") in {"json_object", "json_schema"}
+            and not tools
+        )
 
         system_text, contents = _format_gemini_messages(messages)
         payload: dict[str, Any] = {"contents": contents}
@@ -635,13 +760,34 @@ class GoogleGeminiChatModel(BaseChatModel):
                         "allowedFunctionNames": [tool_choice],
                     }
                 }
+            elif isinstance(tool_choice, dict):
+                if "functionCallingConfig" in tool_choice:
+                    payload["toolConfig"] = tool_choice
+                elif tool_choice.get("type") == "tool" and tool_choice.get("name"):
+                    payload["toolConfig"] = {
+                        "functionCallingConfig": {
+                            "mode": "ANY",
+                            "allowedFunctionNames": [tool_choice["name"]],
+                        }
+                    }
+                elif tool_choice.get("type") in {"any", "required"}:
+                    payload["toolConfig"] = {"functionCallingConfig": {"mode": "ANY"}}
+                elif tool_choice.get("type") == "auto":
+                    payload["toolConfig"] = {"functionCallingConfig": {"mode": "AUTO"}}
+                elif tool_choice.get("type") == "none":
+                    payload["toolConfig"] = {"functionCallingConfig": {"mode": "NONE"}}
 
         timeout = float(kwargs.get("timeout") or self.timeout)
         body = self._post(payload, timeout)
         candidates = body.get("candidates") or []
+        if not candidates:
+            block = (body.get("promptFeedback") or {}).get("blockReason")
+            if block:
+                raise ValueError(f"Gemini blocked request: {block}")
         parts = ((candidates[0].get("content") or {}).get("parts") or []) if candidates else []
         text_parts: list[str] = []
         tool_calls: list[dict[str, Any]] = []
+        thought_signatures: dict[str, str] = {}
         for part in parts:
             if not isinstance(part, dict):
                 continue
@@ -649,11 +795,15 @@ class GoogleGeminiChatModel(BaseChatModel):
                 text_parts.append(str(part["text"]))
             elif "functionCall" in part:
                 fc = part["functionCall"]
+                cid = fc.get("id") or f"call_{uuid4().hex[:20]}"
+                sig = part.get("thoughtSignature") or part.get("thought_signature")
+                if isinstance(sig, str) and sig:
+                    thought_signatures[cid] = sig
                 tool_calls.append(
                     {
                         "name": fc["name"],
                         "args": fc.get("args") if isinstance(fc.get("args"), dict) else {},
-                        "id": fc.get("id") or f"call_{uuid4().hex[:20]}",
+                        "id": cid,
                         "type": "tool_call",
                     }
                 )
@@ -662,11 +812,19 @@ class GoogleGeminiChatModel(BaseChatModel):
             content = _strip_json_fence(content)
         usage_raw = body.get("usageMetadata") or {}
         in_tok = int(usage_raw.get("promptTokenCount") or 0)
-        out_tok = int(usage_raw.get("candidatesTokenCount") or 0)
+        cand_tok = int(usage_raw.get("candidatesTokenCount") or 0)
+        thought_tok = int(usage_raw.get("thoughtsTokenCount") or 0)
+        out_tok = cand_tok + thought_tok
         total_tok = int(usage_raw.get("totalTokenCount") or (in_tok + out_tok))
+        if total_tok > in_tok + out_tok:
+            out_tok = total_tok - in_tok
+        additional_kwargs: dict[str, Any] = {}
+        if thought_signatures:
+            additional_kwargs["gemini_thought_signatures"] = thought_signatures
         ai_msg = AIMessage(
             content=content,
             tool_calls=tool_calls,
+            additional_kwargs=additional_kwargs,
             usage_metadata={
                 "input_tokens": in_tok,
                 "output_tokens": out_tok,
@@ -687,6 +845,7 @@ def build_chat_model(
     provider: str | None = None,
     protocol: str | None = None,
     base_url: str | None = None,
+    no_auth: bool = False,
     http_client: httpx.Client | None = None,
 ) -> BaseChatModel:
     endpoint = resolve_endpoint(
@@ -694,13 +853,15 @@ def build_chat_model(
         provider=provider,
         protocol=protocol,
         base_url=base_url,
+        no_auth=no_auth,
     )
-    effective_key = key or ("local-no-key" if is_local_endpoint(endpoint.base_url) else "")
+    effective_key = "" if endpoint.no_auth else key
     if endpoint.protocol == "anthropic_messages":
         return AnthropicMessagesChatModel(
             model=endpoint.model,
             api_key=effective_key,
             base_url=endpoint.base_url,
+            no_auth=endpoint.no_auth,
             http_client=http_client,
         )
     if endpoint.protocol == "google_gemini":
@@ -708,12 +869,14 @@ def build_chat_model(
             model=endpoint.model,
             api_key=effective_key,
             base_url=endpoint.base_url,
+            no_auth=endpoint.no_auth,
             http_client=http_client,
         )
+    openai_key = NO_AUTH_SENTINEL if endpoint.no_auth and not effective_key else effective_key
     if endpoint.protocol == "openai_responses":
         kwargs: dict[str, Any] = {
             "model": endpoint.model,
-            "api_key": effective_key,
+            "api_key": openai_key,
             "base_url": endpoint.base_url,
             "timeout": 240,
             "max_retries": 1,
@@ -726,7 +889,7 @@ def build_chat_model(
         return ChatOpenAI(**kwargs)
     kwargs = {
         "model": endpoint.model,
-        "api_key": effective_key,
+        "api_key": openai_key,
         "base_url": endpoint.base_url,
         "timeout": 85 if is_deepseek_endpoint(endpoint) else 180,
         "max_retries": 1,
