@@ -27,7 +27,7 @@ function baseSettings(overrides: Partial<Settings> = {}): Settings {
         protocol: 'openai_responses',
         base_url: 'https://api.openai.com/v1',
         default_model: 'gpt-6.3-astra',
-        models: ['gpt-6.3-astra'],
+        models: ['gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.2-terra', 'gpt-6-luna', 'gpt-5.6-luna'],
       },
     },
     protocol_defaults: {
@@ -141,5 +141,77 @@ describe('Model settings state', () => {
 
     expect(state.checkResult.value).toBeUndefined()
     expect(state.fetchingModels.value).toBe(false)
+  })
+
+  it('keeps fetch success banner visible when auto-filling empty model in custom mode', async () => {
+    const fetchModels = vi.fn().mockResolvedValue({
+      ok: true,
+      models: ['qwen3:32b', 'llama3.1:8b'],
+      message: '已获取 2 个可用模型。',
+    })
+    const state = useModelSettings(baseSettings(), {
+      fetchModels,
+      checkSettings: vi.fn(),
+    })
+
+    state.onProviderChange('custom')
+    await nextTick()
+    expect(state.model.value).toBe('')
+
+    await state.loadModels()
+    await nextTick()
+
+    expect(state.model.value).toBe('qwen3:32b')
+    expect(state.fetchedModels.value).toEqual(['qwen3:32b', 'llama3.1:8b'])
+    expect(state.checkResult.value).toEqual({
+      ok: true,
+      message: '已获取 2 个可用模型。',
+    })
+  })
+
+  it('preserves apiKey when switching protocol on the same custom host and clears it on host change', async () => {
+    const state = useModelSettings(
+      baseSettings({
+        provider: 'custom',
+        protocol: 'openai_chat',
+        base_url: 'https://relay-a.example/v1',
+        model: 'custom-model',
+      }),
+    )
+
+    state.apiKey.value = 'sk-relay-a'
+    await nextTick()
+
+    // Same host, different protocol -> keep typed key
+    state.onProtocolChange('openai_responses')
+    await nextTick()
+    expect(state.baseUrl.value).toBe('https://relay-a.example/v1')
+    expect(state.apiKey.value).toBe('sk-relay-a')
+
+    // Different host -> clear typed key so it cannot leak across hosts
+    state.baseUrl.value = 'https://relay-b.example/v1'
+    await nextTick()
+    expect(state.apiKey.value).toBe('')
+  })
+
+  it('resets incompatible preset models and defaults custom protocol to openai_chat when leaving openai preset', async () => {
+    const state = useModelSettings(baseSettings())
+
+    // Pick non-default DeepSeek model, then switch to OpenAI preset
+    state.model.value = 'deepseek-v4-pro'
+    state.onProviderChange('openai')
+    await nextTick()
+    expect(state.providerId.value).toBe('openai')
+    expect(state.model.value).toBe('gpt-6.3-astra')
+    expect(state.protocol.value).toBe('openai_responses')
+
+    // Pick non-default OpenAI model, then switch to Custom
+    state.model.value = 'gpt-6.2-sol'
+    state.onProviderChange('custom')
+    await nextTick()
+    expect(state.providerId.value).toBe('custom')
+    expect(state.model.value).toBe('')
+    expect(state.protocol.value).toBe('openai_chat')
+    expect(state.baseUrl.value).toBe('https://api.openai.com/v1')
   })
 })

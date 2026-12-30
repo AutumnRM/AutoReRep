@@ -228,8 +228,14 @@ def _register_settings(app, ws, jobs):
 
     @app.post("/api/settings/models")
     def models(data: Settings):
+        same_provider = data.provider is None or data.provider == ws.config.get("provider")
+        model = (
+            data.model
+            if data.model is not None
+            else (ws.config["model"] if same_provider else "")
+        )
         ep = ws.endpoint(
-            data.model or ws.config["model"],
+            model,
             provider=data.provider,
             protocol=data.protocol,
             base_url=data.base_url,
@@ -247,7 +253,12 @@ def _register_settings(app, ws, jobs):
 
     @app.post("/api/settings/check")
     def check(data: Settings):
-        model = data.model or ws.config["model"]
+        same_provider = data.provider is None or data.provider == ws.config.get("provider")
+        model = (
+            data.model
+            if data.model is not None
+            else (ws.config["model"] if same_provider else "")
+        )
         ep = ws.endpoint(
             model,
             provider=data.provider,

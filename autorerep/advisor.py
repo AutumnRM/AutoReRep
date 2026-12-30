@@ -8,7 +8,7 @@ from urllib.request import Request, urlopen
 
 import httpx
 from langchain.tools import tool
-from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from pydantic import BaseModel, Field, ValidationError
 
 from . import literature
@@ -22,6 +22,7 @@ from .llm import (
     _anthropic_url,
     _gemini_root,
     build_chat_model,
+    normalize_ai_message,
     resolve_endpoint,
 )
 from .local import openai_model
@@ -365,7 +366,7 @@ class Advisor:
             run["model_issue"] = None
         if run["mode"] == "offline" or run.get("model_issue"):
             return None
-        if not self.key and not self.client:
+        if not self.key and not self.no_auth and not self.client:
             if strict:
                 raise ModelUnavailable("未配置 模型密钥，请在本地设置中填写后继续。")
             run["model_issue"] = "未配置 API 密钥，已使用本地研究策略。"
@@ -467,7 +468,13 @@ class Advisor:
             choice = self.client.bind_tools([fn])
             for _ in range(2):
                 response = self._call(choice, messages, run)
-                messages.append(response)
+                invalid = getattr(response, "invalid_tool_calls", None) or []
+                if not response.tool_calls and invalid:
+                    messages.append(
+                        AIMessage(content=response.content or "(malformed tool call)")
+                    )
+                else:
+                    messages.append(response)
                 success = False
                 for call in response.tool_calls:
                     try:
@@ -479,6 +486,16 @@ class Advisor:
                     record["tools"].append(dict(name=call["name"], args=call["args"], result=value))
                     brief = literature.digest(call["name"],value,sent) if local_catalog else value
                     messages.append(ToolMessage(content=compact(brief), tool_call_id=call["id"]))
+                if response.tool_calls and invalid:
+                    for inv in invalid:
+                        if inv.get("id"):
+                            messages.append(
+                                ToolMessage(
+                                    content=compact({"error": "Malformed tool arguments"}),
+                                    tool_call_id=inv["id"],
+                                    status="error",
+                                )
+                            )
                 if success:
                     break
                 messages.append(HumanMessage(content=f"No usable information was returned. Call {fn.name} with a valid identifier or a more focused query."))
@@ -495,7 +512,7 @@ class Advisor:
         record = dict(role="intervene" if trial["kind"] == "intervention" else "execute",
                       round=run["round"], calls=[], tools=[])
         run["interactions"].append(record)
-        if not self.key and not self.client:
+        if not self.key and not self.no_auth and not self.client:
             raise ModelUnavailable("请配置 模型密钥后继续。")
         spec = dict(experiment_id=trial["id"], protocol=trial["protocol"],
                     hypothesis=next({k:v for k,v in h.items() if k not in ("draft","transfers")} for h in run["hypotheses"]
@@ -524,10 +541,7 @@ class Advisor:
     @staticmethod
     def _call(model, messages, run):
         run["usage"]["requests"] += 1
-        response = model.invoke(messages)
-        # Responses may return typed blocks. Keep the tool call ids on the original message.
-        if isinstance(response.content, list):
-            response.content = response.text
+        response = normalize_ai_message(model.invoke(messages))
         usage = response.usage_metadata or {}
         run["usage"]["tokens"] += usage.get("total_tokens", 0)
         if run.get("interactions"):

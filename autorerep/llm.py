@@ -78,8 +78,29 @@ PRESETS: dict[str, dict[str, Any]] = {
 }
 
 _FENCE_RE = re.compile(r"^\s*```(?:json)?\s*\n?(.*?)\n?\s*```\s*$", re.S | re.I)
+_INNER_FENCE_RE = re.compile(r"```(?:json)?\s*\n?(.*?)\n?\s*```", re.S | re.I)
 _RETRYABLE_STATUS = frozenset({429, 500, 502, 503, 504, 529})
 _GEMINI_ALLOWED_FORMATS = frozenset({"enum", "date-time", "float", "double", "int32", "int64"})
+_GEMINI_SCHEMA_KEYS = frozenset(
+    {
+        "type",
+        "format",
+        "description",
+        "nullable",
+        "enum",
+        "items",
+        "properties",
+        "required",
+        "anyOf",
+        "minimum",
+        "maximum",
+        "minItems",
+        "maxItems",
+        "minProperties",
+        "maxProperties",
+        "propertyOrdering",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -203,13 +224,50 @@ def env_key_names(endpoint: ModelEndpoint) -> tuple[str, ...]:
 
 
 def key_slot(endpoint: ModelEndpoint) -> str:
-    """Scope credentials by provider, protocol, and normalized host:port."""
-    return f"{endpoint.provider}|{endpoint.protocol}|{endpoint_host(endpoint.base_url)}"
+    """Scope credentials by provider and normalized host:port."""
+    return f"{endpoint.provider}|{endpoint_host(endpoint.base_url)}"
 
 
 def _strip_json_fence(text: str) -> str:
-    match = _FENCE_RE.match(text or "")
-    return match.group(1).strip() if match else text
+    raw = (text or "").strip()
+    if not raw:
+        return text or ""
+    try:
+        json.loads(raw)
+        return raw
+    except ValueError:
+        pass
+    match = _FENCE_RE.match(raw)
+    if match:
+        return match.group(1).strip()
+    for candidate in _INNER_FENCE_RE.findall(raw):
+        cleaned = candidate.strip()
+        try:
+            json.loads(cleaned)
+            return cleaned
+        except ValueError:
+            continue
+    pos = raw.find("{")
+    while pos != -1:
+        try:
+            value, end = json.JSONDecoder().raw_decode(raw[pos:])
+            if isinstance(value, dict):
+                return raw[pos : pos + end]
+        except ValueError:
+            pass
+        pos = raw.find("{", pos + 1)
+    return text
+
+
+def normalize_ai_message(response: Any) -> Any:
+    """Flatten Responses typed blocks and drop stateless server item IDs."""
+    if isinstance(getattr(response, "content", None), list):
+        response.content = response.text
+    extra = getattr(response, "additional_kwargs", None)
+    if isinstance(extra, dict):
+        extra.pop("__openai_function_call_ids__", None)
+        extra.pop("reasoning", None)
+    return response
 
 
 def _message_text(content: Any) -> str:
@@ -267,10 +325,36 @@ def _json_type_of(value: Any) -> str | None:
     return None
 
 
-def _sanitize_gemini_schema(schema: Any) -> Any:
+def _sanitize_gemini_schema(
+    schema: Any,
+    *,
+    defs: dict[str, Any] | None = None,
+    seen_refs: frozenset[str] = frozenset(),
+) -> Any:
     if not isinstance(schema, dict):
         return schema
     working = dict(schema)
+
+    local_defs = dict(defs or {})
+    for defs_key in ("$defs", "definitions"):
+        raw_defs = working.pop(defs_key, None)
+        if isinstance(raw_defs, dict):
+            local_defs.update(raw_defs)
+
+    ref = working.pop("$ref", None)
+    if isinstance(ref, str):
+        ref_name = (
+            ref.removeprefix("#/$defs/").removeprefix("#/definitions/")
+            if ref.startswith(("#/$defs/", "#/definitions/"))
+            else ref
+        )
+        if ref_name in local_defs and ref_name not in seen_refs:
+            target = dict(local_defs[ref_name])
+            target.update(working)
+            return _sanitize_gemini_schema(
+                target, defs=local_defs, seen_refs=seen_refs | {ref_name}
+            )
+        working.setdefault("type", "object")
 
     # Merge allOf sub-schemas into a single object schema when possible.
     if "allOf" in working and isinstance(working["allOf"], list):
@@ -278,9 +362,12 @@ def _sanitize_gemini_schema(schema: Any) -> Any:
         merged_props: dict[str, Any] = dict(working.get("properties") or {})
         merged_req: list[str] = list(working.get("required") or [])
         for branch in sub_schemas:
-            if not isinstance(branch, dict):
+            resolved_branch = _sanitize_gemini_schema(
+                branch, defs=local_defs, seen_refs=seen_refs
+            )
+            if not isinstance(resolved_branch, dict):
                 continue
-            for k, v in branch.items():
+            for k, v in resolved_branch.items():
                 if k == "properties" and isinstance(v, dict):
                     merged_props.update(v)
                 elif k == "required" and isinstance(v, list):
@@ -295,29 +382,78 @@ def _sanitize_gemini_schema(schema: Any) -> Any:
         if merged_req:
             working["required"] = merged_req
 
-    cleaned: dict[str, Any] = {}
     nullable = False
-    if "anyOf" in working and isinstance(working["anyOf"], list):
-        non_null = []
-        for branch in working["anyOf"]:
-            if isinstance(branch, dict) and branch.get("type") == "null":
-                nullable = True
-            else:
-                non_null.append(branch)
-        if len(non_null) == 1 and isinstance(non_null[0], dict):
-            merged = {
-                k: v for k, v in working.items() if k not in {"anyOf", "default", "title", "$schema"}
-            }
-            merged.update(non_null[0])
-            result = _sanitize_gemini_schema(merged)
-            if nullable and isinstance(result, dict):
-                result["nullable"] = True
-            return result
+    for union_key in ("anyOf", "oneOf"):
+        if union_key in working and isinstance(working[union_key], list):
+            non_null = []
+            for branch in working[union_key]:
+                if isinstance(branch, dict) and branch.get("type") == "null":
+                    nullable = True
+                else:
+                    non_null.append(branch)
+            if len(non_null) == 1 and isinstance(non_null[0], dict):
+                merged = {
+                    k: v
+                    for k, v in working.items()
+                    if k not in {union_key, "default", "title", "$schema"}
+                }
+                merged.update(non_null[0])
+                result = _sanitize_gemini_schema(
+                    merged, defs=local_defs, seen_refs=seen_refs
+                )
+                if nullable and isinstance(result, dict):
+                    result["nullable"] = True
+                return result
 
-    skip = {"additionalProperties", "$schema", "title", "default", "examples"}
+    # Translate prefixItems (tuple schemas) to Gemini-supported items.
+    prefix_items = working.pop("prefixItems", None)
+    if isinstance(prefix_items, list) and prefix_items and "items" not in working:
+        sanitized_prefix = [
+            _sanitize_gemini_schema(sub, defs=local_defs, seen_refs=seen_refs)
+            for sub in prefix_items
+            if isinstance(sub, dict)
+        ]
+        if len(sanitized_prefix) == 1:
+            working["items"] = sanitized_prefix[0]
+        elif sanitized_prefix:
+            unique: list[dict[str, Any]] = []
+            for sub in sanitized_prefix:
+                if sub not in unique:
+                    unique.append(sub)
+            working["items"] = unique[0] if len(unique) == 1 else {"anyOf": unique}
+
+    # Translate dict[Literal[...], T] propertyNames enum into explicit properties.
+    prop_names = working.pop("propertyNames", None)
+    additional_props = working.get("additionalProperties")
+    if (
+        isinstance(prop_names, dict)
+        and isinstance(prop_names.get("enum"), list)
+        and "properties" not in working
+    ):
+        val_schema = (
+            _sanitize_gemini_schema(
+                additional_props, defs=local_defs, seen_refs=seen_refs
+            )
+            if isinstance(additional_props, dict)
+            else {"type": "string"}
+        )
+        working["properties"] = {
+            str(name): dict(val_schema) if isinstance(val_schema, dict) else val_schema
+            for name in prop_names["enum"]
+        }
+        working.setdefault("type", "object")
+
+    # Gemini v1beta Schema does not support exclusiveMinimum/exclusiveMaximum;
+    # fall back to minimum/maximum if numeric and not already set.
+    exc_min = working.pop("exclusiveMinimum", None)
+    if isinstance(exc_min, (int, float)) and not isinstance(exc_min, bool):
+        working.setdefault("minimum", exc_min)
+    exc_max = working.pop("exclusiveMaximum", None)
+    if isinstance(exc_max, (int, float)) and not isinstance(exc_max, bool):
+        working.setdefault("maximum", exc_max)
+
+    cleaned: dict[str, Any] = {}
     for key, value in working.items():
-        if key in skip:
-            continue
         if key == "const":
             cleaned["enum"] = [value]
             if "type" not in working and (inferred := _json_type_of(value)):
@@ -335,14 +471,46 @@ def _sanitize_gemini_schema(schema: Any) -> Any:
                 cleaned["type"] = non_null[0]
             continue
         if key == "properties" and isinstance(value, dict):
-            cleaned["properties"] = {
-                prop: _sanitize_gemini_schema(sub) for prop, sub in value.items()
+            props = {
+                prop: _sanitize_gemini_schema(sub, defs=local_defs, seen_refs=seen_refs)
+                for prop, sub in value.items()
             }
-        elif key == "items":
-            cleaned["items"] = _sanitize_gemini_schema(value)
-        elif key in {"anyOf", "oneOf"} and isinstance(value, list):
-            cleaned[key] = [_sanitize_gemini_schema(sub) for sub in value]
-        else:
+            if props:
+                cleaned["properties"] = props
+            continue
+        if key == "items":
+            cleaned["items"] = _sanitize_gemini_schema(
+                value, defs=local_defs, seen_refs=seen_refs
+            )
+            continue
+        if key == "oneOf" and isinstance(value, list):
+            if "anyOf" not in cleaned:
+                non_null = [
+                    _sanitize_gemini_schema(sub, defs=local_defs, seen_refs=seen_refs)
+                    for sub in value
+                    if not (isinstance(sub, dict) and sub.get("type") == "null")
+                ]
+                if any(isinstance(sub, dict) and sub.get("type") == "null" for sub in value):
+                    nullable = True
+                if non_null:
+                    cleaned["anyOf"] = non_null
+            continue
+        if key == "anyOf" and isinstance(value, list):
+            non_null = [
+                _sanitize_gemini_schema(sub, defs=local_defs, seen_refs=seen_refs)
+                for sub in value
+                if not (isinstance(sub, dict) and sub.get("type") == "null")
+            ]
+            if any(isinstance(sub, dict) and sub.get("type") == "null" for sub in value):
+                nullable = True
+            if non_null:
+                cleaned["anyOf"] = non_null
+            continue
+        if key == "required" and isinstance(value, list):
+            if value:
+                cleaned["required"] = value
+            continue
+        if key in _GEMINI_SCHEMA_KEYS:
             cleaned[key] = value
     if nullable:
         cleaned["nullable"] = True
@@ -532,7 +700,7 @@ class AnthropicMessagesChatModel(BaseChatModel):
     no_auth: bool = False
     timeout: float = 180.0
     max_retries: int = 1
-    max_tokens: int = 4096
+    max_tokens: int = 8192
     anthropic_version: str = ANTHROPIC_VERSION
     http_client: httpx.Client | None = Field(default=None, exclude=True)
 
@@ -851,6 +1019,47 @@ class GoogleGeminiChatModel(BaseChatModel):
         return ChatResult(generations=[ChatGeneration(message=ai_msg)])
 
 
+def _strip_auth_header(request: httpx.Request) -> None:
+    request.headers.pop("authorization", None)
+
+
+class _NoAuthForwardTransport(httpx.BaseTransport):
+    """Forward requests through a caller-supplied httpx.Client without sending Authorization."""
+
+    def __init__(self, client: httpx.Client):
+        self._client = client
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        request.headers.pop("authorization", None)
+        return self._client.send(request)
+
+
+def _openai_http_kwargs(
+    *,
+    timeout: float,
+    no_auth: bool,
+    http_client: httpx.Client | None,
+) -> dict[str, Any]:
+    kwargs: dict[str, Any] = {}
+    if no_auth:
+        if http_client is not None:
+            kwargs["http_client"] = httpx.Client(
+                transport=_NoAuthForwardTransport(http_client),
+                timeout=timeout,
+            )
+        else:
+            kwargs["http_client"] = httpx.Client(
+                timeout=timeout,
+                event_hooks={"request": [_strip_auth_header]},
+            )
+    elif http_client is not None:
+        kwargs["http_client"] = http_client
+    elif "http_socket_options" in ChatOpenAI.model_fields:
+        # Preserve httpx's native environment and OS system proxy auto-detection.
+        kwargs["http_socket_options"] = ()
+    return kwargs
+
+
 def build_chat_model(
     key: str,
     model: str,
@@ -887,28 +1096,40 @@ def build_chat_model(
         )
     openai_key = NO_AUTH_SENTINEL if endpoint.no_auth and not effective_key else effective_key
     if endpoint.protocol == "openai_responses":
+        timeout = 240.0
         kwargs: dict[str, Any] = {
             "model": endpoint.model,
             "api_key": openai_key,
             "base_url": endpoint.base_url,
-            "timeout": 240,
+            "timeout": timeout,
             "max_retries": 1,
             "use_responses_api": True,
             "output_version": "v0",
             "store": False,
         }
-        if http_client is not None:
-            kwargs["http_client"] = http_client
+        kwargs.update(
+            _openai_http_kwargs(
+                timeout=timeout,
+                no_auth=endpoint.no_auth,
+                http_client=http_client,
+            )
+        )
         return ChatOpenAI(**kwargs)
+    timeout = 85.0 if is_deepseek_endpoint(endpoint) else 180.0
     kwargs = {
         "model": endpoint.model,
         "api_key": openai_key,
         "base_url": endpoint.base_url,
-        "timeout": 85 if is_deepseek_endpoint(endpoint) else 180,
+        "timeout": timeout,
         "max_retries": 1,
     }
     if is_deepseek_endpoint(endpoint):
         kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
-    if http_client is not None:
-        kwargs["http_client"] = http_client
+    kwargs.update(
+        _openai_http_kwargs(
+            timeout=timeout,
+            no_auth=endpoint.no_auth,
+            http_client=http_client,
+        )
+    )
     return ChatOpenAI(**kwargs)

@@ -204,13 +204,15 @@ class Workspace:
     ):
         chosen_model = self.config["model"] if model is None else model
         same_model = chosen_model == self.config["model"]
-        if provider is None and same_model:
+        same_provider = provider is None or provider == self.config.get("provider")
+        same_protocol = protocol is None or protocol == self.config.get("protocol")
+        if provider is None and same_model and same_protocol:
             provider = self.config.get("provider")
-        if protocol is None and same_model:
+        if protocol is None and same_model and same_provider:
             protocol = self.config.get("protocol")
-        if base_url is None and same_model:
+        if base_url is None and same_model and same_provider and same_protocol:
             base_url = self.config.get("base_url")
-        if no_auth is None and same_model:
+        if no_auth is None and same_model and same_provider and same_protocol:
             no_auth = self.config.get("no_auth")
         return resolve_endpoint(
             chosen_model,

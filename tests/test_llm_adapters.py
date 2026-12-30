@@ -859,3 +859,399 @@ def test_taskbench_gallery_regeneration_uses_run_original_endpoint(tmp_path, mon
     assert captured["base_url"] == "https://endpoint-a.example/v1"
     assert captured["key"] == "KEY_A"
     assert captured["model"] == "shared-model"
+
+
+def test_gemini_schema_sanitizer_strips_unsupported_keywords_and_resolves_refs():
+    from autorerep.openlab.discrimination import Contrast
+    from autorerep.openlab.research_story import ResearchStory
+
+    raw = {
+        "$defs": {
+            "Child": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "minLength": 1, "maxLength": 40, "pattern": "^[a-z]+$"},
+                    "score": {"type": "number", "exclusiveMinimum": 0.0, "exclusiveMaximum": 1.0},
+                },
+                "required": ["name"],
+            },
+            "Node": {
+                "type": "object",
+                "properties": {
+                    "next": {"$ref": "#/$defs/Node", "description": "Next node"},
+                },
+            },
+        },
+        "type": "object",
+        "properties": {
+            "child": {"$ref": "#/$defs/Child"},
+            "cycle": {"$ref": "#/$defs/Node"},
+            "pair": {"type": "array", "prefixItems": [{"type": "integer"}, {"type": "integer"}]},
+            "summary": {
+                "type": "object",
+                "propertyNames": {"enum": ["en", "zh", "fr"]},
+                "additionalProperties": {"type": "string"},
+            },
+            "choice": {"oneOf": [{"type": "string"}, {"type": "null"}]},
+        },
+    }
+    sanitized = llm._sanitize_gemini_schema(raw)
+
+    def collect_keys(node):
+        keys = set()
+        if isinstance(node, dict):
+            for k, v in node.items():
+                keys.add(k)
+                if k == "properties" and isinstance(v, dict):
+                    for sub in v.values():
+                        keys |= collect_keys(sub)
+                else:
+                    keys |= collect_keys(v)
+        elif isinstance(node, list):
+            for item in node:
+                keys |= collect_keys(item)
+        return keys
+
+    assert collect_keys(sanitized) <= llm._GEMINI_SCHEMA_KEYS
+    assert sanitized["properties"]["cycle"]["properties"]["next"]["type"] == "object"
+    assert sanitized["properties"]["cycle"]["properties"]["next"]["description"] == "Next node"
+    assert sanitized["properties"]["child"]["properties"]["score"]["minimum"] == 0.0
+    assert sanitized["properties"]["child"]["properties"]["score"]["maximum"] == 1.0
+    assert sanitized["properties"]["pair"]["items"] == {"type": "integer"}
+    assert set(sanitized["properties"]["summary"]["properties"]) == {"en", "zh", "fr"}
+    assert sanitized["properties"]["choice"] == {"type": "string", "nullable": True}
+
+    for model_cls in (ResearchStory, Contrast, advisor.DisplaySummary):
+        spec = llm._openai_tool_spec(model_cls)
+        cleaned = llm._sanitize_gemini_schema(spec["parameters"])
+        assert collect_keys(cleaned) <= llm._GEMINI_SCHEMA_KEYS
+
+
+def test_anthropic_json_fence_with_preamble_and_higher_max_tokens():
+    seen = []
+
+    def endpoint(req):
+        body = json.loads(req.content)
+        seen.append(body)
+        payload = json.dumps(
+            {"applicable": True, "interpretation": "preamble stripped", "hypotheses": []}
+        )
+        return httpx.Response(
+            200,
+            json={
+                "id": "msg_preamble",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-4-5",
+                "stop_reason": "end_turn",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": f"Here is the requested JSON object:\n```json\n{payload}\n```",
+                    }
+                ],
+                "usage": {"input_tokens": 20, "output_tokens": 15},
+            },
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(endpoint)) as http:
+        client = advisor.model_client(
+            "sk-ant-test",
+            "claude-sonnet-4-5",
+            provider="custom",
+            protocol="anthropic_messages",
+            http_client=http,
+        )
+        run = new_run(ResearchInput(question="PCA", mode="auto"), "claude-sonnet-4-5")
+        researcher = advisor.Advisor(None, "claude-sonnet-4-5", KnowledgeBase(), client)
+        answer = researcher.ask(run, "explore", "test", {}, advisor.Exploration)
+        assert answer is not None and answer.interpretation == "preamble stripped"
+        assert seen[0]["max_tokens"] >= 8192
+
+    # Bare JSON after prose containing non-JSON braces like {x}
+    extracted = llm._strip_json_fence('Use {x} as symbol. Output: {"ok": true}')
+    assert json.loads(extracted) == {"ok": True}
+
+
+def test_openai_no_auth_omits_authorization_header_and_allows_empty_key(monkeypatch):
+    seen_headers = []
+
+    def endpoint(req):
+        seen_headers.append(dict(req.headers))
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-noauth",
+                "object": "chat.completion",
+                "created": 1200000,
+                "model": "qwen3:32b",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "stop",
+                        "message": {
+                            "role": "assistant",
+                            "content": json.dumps(
+                                {
+                                    "applicable": True,
+                                    "interpretation": "no-auth ok",
+                                    "hypotheses": [],
+                                }
+                            ),
+                        },
+                    }
+                ],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 5, "total_tokens": 10},
+            },
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(endpoint)) as http:
+        monkeypatch.setattr(
+            advisor,
+            "model_client",
+            lambda key, model, **kw: llm.build_chat_model(
+                key, model, http_client=http, **kw
+            ),
+        )
+        run = new_run(ResearchInput(question="PCA", mode="model"), "qwen3:32b")
+        researcher = advisor.Advisor(
+            "",
+            "qwen3:32b",
+            KnowledgeBase(),
+            provider="custom",
+            protocol="openai_chat",
+            base_url="http://127.0.0.1:11434/v1",
+            no_auth=True,
+        )
+        answer = researcher.ask(run, "explore", "test", {}, advisor.Exploration)
+        assert answer is not None and answer.interpretation == "no-auth ok"
+        assert "authorization" not in seen_headers[0]
+
+    # Default ChatOpenAI preserves httpx proxy auto-detection when http_socket_options exists
+    default_client = llm.build_chat_model("sk-test", "deepseek-flash", provider="deepseek")
+    if "http_socket_options" in type(default_client).model_fields:
+        assert default_client.http_socket_options == ()
+
+    # Default no_auth ChatOpenAI (without caller http_client) constructs cleanly with strip-auth hook
+    no_auth_default = llm.build_chat_model(
+        "",
+        "qwen3:32b",
+        provider="custom",
+        protocol="openai_chat",
+        base_url="http://127.0.0.1:11434/v1",
+        no_auth=True,
+    )
+    assert no_auth_default.http_client is not None
+    assert llm._strip_auth_header in no_auth_default.http_client.event_hooks["request"]
+
+
+def test_openai_responses_multiturn_strips_orphaned_fc_and_reasoning_ids():
+    seen_inputs = []
+
+    @tool
+    def inspect_view(view: str) -> str:
+        """Inspect view."""
+        return "ok"
+
+    def endpoint(req):
+        body = json.loads(req.content)
+        seen_inputs.append(body["input"])
+        if len(seen_inputs) == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "id": "resp_1",
+                    "object": "response",
+                    "model": "gpt-6.3-astra",
+                    "status": "completed",
+                    "output": [
+                        {"type": "reasoning", "id": "rs_123", "summary": []},
+                        {
+                            "type": "message",
+                            "id": "msg_1",
+                            "status": "completed",
+                            "role": "assistant",
+                            "content": [{"type": "output_text", "text": "Checking", "annotations": []}],
+                        },
+                        {
+                            "type": "function_call",
+                            "id": "fc_456",
+                            "call_id": "call_789",
+                            "name": "inspect_view",
+                            "arguments": json.dumps({"view": "model"}),
+                            "status": "completed",
+                        },
+                    ],
+                    "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "id": "resp_2",
+                "object": "response",
+                "model": "gpt-6.3-astra",
+                "status": "completed",
+                "output": [
+                    {
+                        "type": "message",
+                        "id": "msg_2",
+                        "status": "completed",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": '{"ok":true}', "annotations": []}],
+                    }
+                ],
+                "usage": {"input_tokens": 20, "output_tokens": 5, "total_tokens": 25},
+            },
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(endpoint)) as http:
+        client = llm.build_chat_model(
+            "sk-oa-test", "gpt-6.3-astra", provider="openai", http_client=http
+        )
+        messages = [SystemMessage(content="sys"), HumanMessage(content="inspect")]
+        first = llm.normalize_ai_message(client.bind_tools([inspect_view]).invoke(messages))
+        messages.append(first)
+        messages.append(ToolMessage(content="ok", tool_call_id="call_789"))
+        messages.append(HumanMessage(content="Return JSON"))
+        client.bind(response_format={"type": "json_object"}).invoke(messages)
+
+    fc_items = [item for item in seen_inputs[1] if item.get("type") == "function_call"]
+    assert len(fc_items) == 1
+    assert fc_items[0]["call_id"] == "call_789"
+    assert "id" not in fc_items[0]
+
+
+def test_workspace_endpoint_and_models_api_do_not_leak_base_url_across_protocols(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("AUTOREREP_KB", "")
+    monkeypatch.delenv("AUTOREREP_API_KEY", raising=False)
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    ws = Workspace(tmp_path)
+
+    # Default config is deepseek (https://api.deepseek.com); requesting custom anthropic
+    # without base_url must resolve to Anthropic default, never api.deepseek.com.
+    ep = ws.endpoint(
+        ws.config["model"],
+        provider="custom",
+        protocol="anthropic_messages",
+    )
+    assert ep.base_url == llm.ANTHROPIC_BASE_URL
+
+    seen_urls = []
+
+    def fake_open(req, timeout):
+        seen_urls.append(req.full_url)
+        return io.BytesIO(b'{"data":[{"id":"claude-sonnet-4-5"}]}')
+
+    monkeypatch.setattr(advisor, "urlopen", fake_open)
+    with TestClient(create_app(ws)) as c:
+        res = c.post(
+            "/api/settings/models",
+            json={
+                "provider": "custom",
+                "protocol": "anthropic_messages",
+                "api_key": "sk-ant-isolated",
+            },
+        )
+        assert res.status_code == 200 and res.json()["ok"]
+    assert seen_urls == ["https://api.anthropic.com/v1/models"]
+
+    # Switching protocol on the SAME custom host preserves the in-memory session API key
+    ws.update(
+        {
+            "provider": "custom",
+            "protocol": "openai_chat",
+            "base_url": "https://relay-a.example/v1",
+            "model": "m1",
+            "api_key": "KEY_RELAY_A",
+        }
+    )
+    ws.update(
+        {
+            "provider": "custom",
+            "protocol": "openai_responses",
+            "base_url": "https://relay-a.example/v1",
+            "model": "m1",
+        }
+    )
+    assert ws.key == "KEY_RELAY_A"
+
+
+def test_advisor_retrieve_recovers_from_invalid_tool_calls():
+    from langchain_core.messages import AIMessage
+
+    seen_histories = []
+
+    class FakeToolClient:
+        def __init__(self):
+            self.calls = 0
+
+        def bind_tools(self, tools):
+            return self
+
+        def invoke(self, messages):
+            seen_histories.append(list(messages))
+            self.calls += 1
+            if self.calls == 1:
+                return AIMessage(
+                    content="",
+                    tool_calls=[],
+                    invalid_tool_calls=[
+                        {
+                            "name": "search_units",
+                            "args": "{broken",
+                            "id": "call_broken",
+                            "error": "JSON decode error",
+                            "type": "invalid_tool_call",
+                        }
+                    ],
+                    additional_kwargs={
+                        "tool_calls": [
+                            {
+                                "id": "call_broken",
+                                "type": "function",
+                                "function": {"name": "search_units", "arguments": "{broken"},
+                            }
+                        ]
+                    },
+                    usage_metadata={"input_tokens": 5, "output_tokens": 5, "total_tokens": 10},
+                )
+            if self.calls == 2:
+                return AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "name": "search_units",
+                            "args": {"query": "PCA"},
+                            "id": "call_ok_1",
+                            "type": "tool_call",
+                        }
+                    ],
+                    usage_metadata={"input_tokens": 5, "output_tokens": 5, "total_tokens": 10},
+                )
+            return AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "read_method",
+                        "args": {"method_id": "M-F03-006"},
+                        "id": "call_ok_2",
+                        "type": "tool_call",
+                    }
+                ],
+                usage_metadata={"input_tokens": 5, "output_tokens": 5, "total_tokens": 10},
+            )
+
+    run = new_run(ResearchInput(question="PCA", mode="model"), "qwen3-max")
+    record = {"role": "explore", "round": 1, "tools": [], "calls": []}
+    run["interactions"].append(record)
+    adv = advisor.Advisor("k", "qwen3-max", KnowledgeBase(), FakeToolClient())
+    msgs = [SystemMessage(content="sys"), HumanMessage(content="go")]
+    adv.retrieve(msgs, run, record, "explore")
+    # Second invocation must NOT contain raw additional_kwargs.tool_calls without a ToolMessage
+    ai_turns = [m for m in seen_histories[1] if isinstance(m, AIMessage)]
+    assert len(ai_turns) == 1
+    assert not ai_turns[0].additional_kwargs.get("tool_calls")
+    assert not ai_turns[0].tool_calls
