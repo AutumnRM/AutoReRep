@@ -3,6 +3,7 @@ import inspect
 import json
 from typing import Literal
 from urllib.error import HTTPError
+from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 import httpx
@@ -50,6 +51,16 @@ def _get_json(url, headers):
         return json.load(res)
 
 
+_MAX_MODEL_PAGES = 20
+
+
+def _append_query(url, params):
+    if not params:
+        return url
+    sep = "&" if "?" in url else "?"
+    return url + sep + urlencode(params)
+
+
 def list_models(
     key, *, provider=None, protocol=None, base_url=None, model="", no_auth=False
 ):
@@ -64,26 +75,57 @@ def list_models(
     if not effective_key and not endpoint.no_auth:
         return dict(ok=False, models=[], message="请先输入密钥或配置环境变量。")
     try:
+        raw = []
         if endpoint.protocol == "anthropic_messages":
-            url = _anthropic_url(endpoint.base_url, "models")
+            base = _anthropic_url(endpoint.base_url, "models")
             headers = {"anthropic-version": ANTHROPIC_VERSION}
             if effective_key:
                 headers["x-api-key"] = effective_key
-            data = _get_json(url, headers)
-            raw = [x["id"] for x in data.get("data", []) if isinstance(x, dict) and x.get("id")]
+            after_id = None
+            seen_cursors = set()
+            for _ in range(_MAX_MODEL_PAGES):
+                url = _append_query(base, {"after_id": after_id} if after_id else None)
+                data = _get_json(url, headers)
+                page = [
+                    x["id"]
+                    for x in data.get("data", [])
+                    if isinstance(x, dict) and x.get("id")
+                ]
+                raw.extend(page)
+                last_id = data.get("last_id")
+                if not data.get("has_more") or not last_id or last_id in seen_cursors:
+                    break
+                seen_cursors.add(last_id)
+                after_id = last_id
         elif endpoint.protocol == "google_gemini":
-            url = _gemini_root(endpoint.base_url) + "/models"
+            base = _gemini_root(endpoint.base_url) + "/models"
             headers = {"x-goog-api-key": effective_key} if effective_key else {}
-            data = _get_json(url, headers)
-            raw = [
-                x["name"].removeprefix("models/")
-                for x in data.get("models", [])
-                if isinstance(x, dict) and x.get("name")
-            ]
+            page_token = None
+            seen_tokens = set()
+            for _ in range(_MAX_MODEL_PAGES):
+                url = _append_query(
+                    base, {"pageToken": page_token} if page_token else None
+                )
+                data = _get_json(url, headers)
+                page = [
+                    x["name"].removeprefix("models/")
+                    for x in data.get("models", [])
+                    if isinstance(x, dict) and x.get("name")
+                ]
+                raw.extend(page)
+                next_token = data.get("nextPageToken")
+                if not next_token or next_token in seen_tokens:
+                    break
+                seen_tokens.add(next_token)
+                page_token = next_token
         else:
             headers = {"Authorization": "Bearer " + effective_key} if effective_key else {}
             data = _get_json(endpoint.base_url + "/models", headers)
-            raw = [x["id"] for x in data["data"] if isinstance(x, dict) and x.get("id")]
+            raw = [
+                x["id"]
+                for x in data["data"]
+                if isinstance(x, dict) and x.get("id")
+            ]
     except HTTPError as exc:
         if exc.code in (401, 403):
             return dict(ok=False, models=[], message="鉴权失败，请更换密钥。")

@@ -609,16 +609,17 @@ class AnthropicMessagesChatModel(BaseChatModel):
             payload["stop_sequences"] = stop
         if tools:
             payload["tools"] = tools
-            if tool_choice in {"required", "any"}:
-                payload["tool_choice"] = {"type": "any"}
-            elif tool_choice == "auto":
-                payload["tool_choice"] = {"type": "auto"}
-            elif tool_choice == "none":
-                payload["tool_choice"] = {"type": "none"}
-            elif isinstance(tool_choice, str):
-                payload["tool_choice"] = {"type": "tool", "name": tool_choice}
-            elif isinstance(tool_choice, dict):
+            if isinstance(tool_choice, dict):
                 payload["tool_choice"] = tool_choice
+            elif isinstance(tool_choice, str):
+                if tool_choice in {"required", "any"}:
+                    payload["tool_choice"] = {"type": "any"}
+                elif tool_choice == "auto":
+                    payload["tool_choice"] = {"type": "auto"}
+                elif tool_choice == "none":
+                    payload["tool_choice"] = {"type": "none"}
+                else:
+                    payload["tool_choice"] = {"type": "tool", "name": tool_choice}
 
         timeout = float(kwargs.get("timeout") or self.timeout)
         body = self._post(payload, timeout)
@@ -747,20 +748,7 @@ class GoogleGeminiChatModel(BaseChatModel):
 
         if tools:
             payload["tools"] = [{"functionDeclarations": tools}]
-            if tool_choice in {"required", "any"}:
-                payload["toolConfig"] = {"functionCallingConfig": {"mode": "ANY"}}
-            elif tool_choice == "auto":
-                payload["toolConfig"] = {"functionCallingConfig": {"mode": "AUTO"}}
-            elif tool_choice == "none":
-                payload["toolConfig"] = {"functionCallingConfig": {"mode": "NONE"}}
-            elif isinstance(tool_choice, str):
-                payload["toolConfig"] = {
-                    "functionCallingConfig": {
-                        "mode": "ANY",
-                        "allowedFunctionNames": [tool_choice],
-                    }
-                }
-            elif isinstance(tool_choice, dict):
+            if isinstance(tool_choice, dict):
                 if "functionCallingConfig" in tool_choice:
                     payload["toolConfig"] = tool_choice
                 elif tool_choice.get("type") == "tool" and tool_choice.get("name"):
@@ -770,12 +758,37 @@ class GoogleGeminiChatModel(BaseChatModel):
                             "allowedFunctionNames": [tool_choice["name"]],
                         }
                     }
+                elif (
+                    tool_choice.get("type") == "function"
+                    and isinstance(tool_choice.get("function"), dict)
+                    and tool_choice["function"].get("name")
+                ):
+                    payload["toolConfig"] = {
+                        "functionCallingConfig": {
+                            "mode": "ANY",
+                            "allowedFunctionNames": [tool_choice["function"]["name"]],
+                        }
+                    }
                 elif tool_choice.get("type") in {"any", "required"}:
                     payload["toolConfig"] = {"functionCallingConfig": {"mode": "ANY"}}
                 elif tool_choice.get("type") == "auto":
                     payload["toolConfig"] = {"functionCallingConfig": {"mode": "AUTO"}}
                 elif tool_choice.get("type") == "none":
                     payload["toolConfig"] = {"functionCallingConfig": {"mode": "NONE"}}
+            elif isinstance(tool_choice, str):
+                if tool_choice in {"required", "any"}:
+                    payload["toolConfig"] = {"functionCallingConfig": {"mode": "ANY"}}
+                elif tool_choice == "auto":
+                    payload["toolConfig"] = {"functionCallingConfig": {"mode": "AUTO"}}
+                elif tool_choice == "none":
+                    payload["toolConfig"] = {"functionCallingConfig": {"mode": "NONE"}}
+                else:
+                    payload["toolConfig"] = {
+                        "functionCallingConfig": {
+                            "mode": "ANY",
+                            "allowedFunctionNames": [tool_choice],
+                        }
+                    }
 
         timeout = float(kwargs.get("timeout") or self.timeout)
         body = self._post(payload, timeout)

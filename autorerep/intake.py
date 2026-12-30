@@ -124,15 +124,19 @@ def _advisory_context(draft, item):
 def advise(ws, draft, item):
     if not ws.key:
         raise ModelUnavailable("请先在本地设置中配置模型。")
-    ep = ws.endpoint()
-    agent = Scientist(
-        ws.key,
-        ep.model,
-        None,
-        provider=ep.provider,
-        protocol=ep.protocol,
-        base_url=ep.base_url,
-        no_auth=ep.no_auth,
+    ep = ws.endpoint() if hasattr(ws, "endpoint") else None
+    agent = (
+        Scientist(
+            ws.key,
+            ep.model,
+            None,
+            provider=ep.provider,
+            protocol=ep.protocol,
+            base_url=ep.base_url,
+            no_auth=ep.no_auth,
+        )
+        if ep is not None
+        else Scientist(ws.key, ws.config["model"], None)
     )
     record = dict(
         model=ws.config["model"], round=0, interactions=[], usage=draft["usage"]

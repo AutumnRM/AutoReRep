@@ -629,15 +629,19 @@ def assist(ws, protocol):
     evidence = excerpts(protocol)
     if not evidence or protocol["status"] != "pending" or protocol["assisted"]:
         raise ValueError("No pending source excerpts to summarize.")
-    ep = ws.endpoint()
-    agent = Scientist(
-        ws.key,
-        ep.model,
-        None,
-        provider=ep.provider,
-        protocol=ep.protocol,
-        base_url=ep.base_url,
-        no_auth=ep.no_auth,
+    ep = ws.endpoint() if hasattr(ws, "endpoint") else None
+    agent = (
+        Scientist(
+            ws.key,
+            ep.model,
+            None,
+            provider=ep.provider,
+            protocol=ep.protocol,
+            base_url=ep.base_url,
+            no_auth=ep.no_auth,
+        )
+        if ep is not None
+        else Scientist(ws.key, ws.config["model"], None)
     )
     record = {
         "model": ws.config["model"],

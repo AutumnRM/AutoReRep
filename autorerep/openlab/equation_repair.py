@@ -209,11 +209,14 @@ Use the last_implementation and last_declaration to audit what actually went wro
 
     ep = (
         agent.ws.endpoint_for_run(agent.s)
-        if hasattr(agent, "ws")
+        if hasattr(agent, "ws") and hasattr(agent.ws, "endpoint_for_run")
         else None
     )
     bind_kwargs = {"response_format": {"type": "json_object"}, "timeout": 235}
-    if ep is not None and is_deepseek_endpoint(ep):
+    if ep is not None:
+        if is_deepseek_endpoint(ep):
+            bind_kwargs["extra_body"] = {"thinking": {"type": "enabled"}}
+    elif not agent.s.get("model") or agent.s["model"].startswith("deepseek"):
         bind_kwargs["extra_body"] = {"thinking": {"type": "enabled"}}
     model = agent.client.bind(**bind_kwargs)
     msg = agent.invoke(

@@ -639,3 +639,223 @@ def test_settings_api_decoupled_provider_protocol_no_auth_and_models(tmp_path, m
         assert listed.status_code == 200
         assert listed.json()["ok"]
         assert listed.json()["models"] == ["deepseek-flash", "deepseek-v4-pro"]
+
+
+def test_dict_tool_choice_for_anthropic_and_gemini():
+    @tool
+    def ping(x: int) -> int:
+        """Ping."""
+        return x
+
+    seen_ant = []
+
+    def ant_endpoint(req):
+        seen_ant.append(json.loads(req.content))
+        return httpx.Response(
+            200,
+            json={
+                "id": "msg_1",
+                "model": "claude-sonnet-4-5",
+                "content": [
+                    {"type": "tool_use", "id": "toolu_1", "name": "ping", "input": {"x": 2}}
+                ],
+                "usage": {"input_tokens": 10, "output_tokens": 5},
+            },
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(ant_endpoint)) as http:
+        client = advisor.model_client(
+            "sk-ant-test",
+            "claude-sonnet-4-5",
+            provider="custom",
+            protocol="anthropic_messages",
+            http_client=http,
+        )
+        msg = client.bind_tools([ping], tool_choice={"type": "tool", "name": "ping"}).invoke(
+            [HumanMessage(content="hi")]
+        )
+        assert seen_ant[0]["tool_choice"] == {"type": "tool", "name": "ping"}
+        assert msg.tool_calls[0]["name"] == "ping"
+
+    seen_gem = []
+
+    def gem_endpoint(req):
+        seen_gem.append(json.loads(req.content))
+        return httpx.Response(
+            200,
+            json={
+                "modelVersion": "gemini-3.5-flash",
+                "candidates": [
+                    {
+                        "finishReason": "STOP",
+                        "content": {
+                            "role": "model",
+                            "parts": [{"functionCall": {"name": "ping", "args": {"x": 3}}}],
+                        },
+                    }
+                ],
+                "usageMetadata": {
+                    "promptTokenCount": 10,
+                    "candidatesTokenCount": 5,
+                    "totalTokenCount": 15,
+                },
+            },
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(gem_endpoint)) as http:
+        client = advisor.model_client(
+            "gem-secret",
+            "gemini-3.5-flash",
+            provider="custom",
+            protocol="google_gemini",
+            http_client=http,
+        )
+        msg = client.bind_tools([ping], tool_choice={"type": "tool", "name": "ping"}).invoke(
+            [HumanMessage(content="hi")]
+        )
+        assert seen_gem[0]["toolConfig"] == {
+            "functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": ["ping"]}
+        }
+        assert msg.tool_calls[0]["name"] == "ping"
+
+        # String tool_choice continues to work
+        client.bind_tools([ping], tool_choice="required").invoke([HumanMessage(content="hi")])
+        assert seen_gem[1]["toolConfig"] == {"functionCallingConfig": {"mode": "ANY"}}
+
+
+def test_list_and_check_models_follow_pagination_for_anthropic_and_gemini(monkeypatch):
+    seen_urls = []
+
+    def fake_open(req, timeout):
+        url = req.full_url
+        seen_urls.append(url)
+        if "/v1/models" in url:
+            if "after_id=claude-p1-b" in url:
+                return io.BytesIO(
+                    json.dumps(
+                        {
+                            "data": [{"id": "claude-p1-b"}, {"id": "claude-page-2"}],
+                            "has_more": False,
+                            "last_id": "claude-page-2",
+                        }
+                    ).encode()
+                )
+            return io.BytesIO(
+                json.dumps(
+                    {
+                        "data": [{"id": "claude-p1-a"}, {"id": "claude-p1-b"}],
+                        "has_more": True,
+                        "last_id": "claude-p1-b",
+                    }
+                ).encode()
+            )
+        if "/v1beta/models" in url:
+            if "pageToken=tok-2" in url:
+                return io.BytesIO(
+                    json.dumps(
+                        {
+                            "models": [
+                                {"name": "models/gemini-p1"},
+                                {"name": "models/gemini-page-2"},
+                            ]
+                        }
+                    ).encode()
+                )
+            return io.BytesIO(
+                json.dumps(
+                    {
+                        "models": [{"name": "models/gemini-p1"}],
+                        "nextPageToken": "tok-2",
+                    }
+                ).encode()
+            )
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    monkeypatch.setattr(advisor, "urlopen", fake_open)
+
+    ant_list = advisor.list_models(
+        "ant-key",
+        provider="custom",
+        protocol="anthropic_messages",
+        base_url="https://api.anthropic.com",
+    )
+    assert ant_list["ok"]
+    assert ant_list["models"] == ["claude-p1-a", "claude-p1-b", "claude-page-2"]
+    ant_check = advisor.check_model(
+        "ant-key",
+        "claude-page-2",
+        provider="custom",
+        protocol="anthropic_messages",
+        base_url="https://api.anthropic.com",
+    )
+    assert ant_check["ok"]
+
+    gem_list = advisor.list_models(
+        "gem-key",
+        provider="custom",
+        protocol="google_gemini",
+        base_url="https://generativelanguage.googleapis.com",
+    )
+    assert gem_list["ok"]
+    assert gem_list["models"] == ["gemini-p1", "gemini-page-2"]
+    gem_check = advisor.check_model(
+        "gem-key",
+        "gemini-page-2",
+        provider="custom",
+        protocol="google_gemini",
+        base_url="https://generativelanguage.googleapis.com",
+    )
+    assert gem_check["ok"]
+
+
+def test_taskbench_gallery_regeneration_uses_run_original_endpoint(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from autorerep.openlab import gallery
+
+    monkeypatch.setenv("AUTOREREP_KB", "")
+    monkeypatch.delenv("AUTOREREP_API_KEY", raising=False)
+    ws = Workspace(tmp_path)
+
+    # Endpoint A serves "shared-model"
+    ws.update(
+        {
+            "provider": "custom",
+            "protocol": "openai_chat",
+            "base_url": "https://endpoint-a.example/v1",
+            "model": "shared-model",
+            "api_key": "KEY_A",
+        }
+    )
+    run = new_run(
+        ResearchInput(question="TaskBench gallery", mode="model"),
+        "shared-model",
+        endpoint=ws.endpoint(),
+    )
+    run["lab"] = {"kind": "taskbench"}
+
+    # User later switches workspace to endpoint B with the SAME model ID
+    ws.update(
+        {
+            "provider": "custom",
+            "protocol": "openai_chat",
+            "base_url": "https://endpoint-b.example/v1",
+            "model": "shared-model",
+            "api_key": "KEY_B",
+        }
+    )
+
+    captured = {}
+
+    class StubScientist:
+        def __init__(self, key, model, kb, client=None, **kwargs):
+            captured.update(key=key, model=model, **kwargs)
+
+        def respond(self, record, messages, schema, validate):
+            return SimpleNamespace(model_dump=lambda: {"interpretation": "ok", "order": [1], "focus": "none"})
+
+    monkeypatch.setattr(gallery, "Scientist", StubScientist)
+    context = {"panels": [{"id": 1}], "available_focus": ["none"]}
+    gallery._curate(ws, context, run["model"], run=run)
+    assert captured["base_url"] == "https://endpoint-a.example/v1"
+    assert captured["key"] == "KEY_A"
+    assert captured["model"] == "shared-model"
