@@ -70,7 +70,17 @@ class Research:
         self.ws, self.kb = workspace, kb
         self.root = workspace.folder(run["id"])
         self.pause = pause or Event()
-        self.advisor = Advisor(workspace.key_for(run["model"]), run["model"], kb, client)
+        ep = workspace.endpoint_for_run(run)
+        self.advisor = Advisor(
+            workspace.key_for_endpoint(ep),
+            ep.model,
+            kb,
+            client,
+            provider=ep.provider,
+            protocol=ep.protocol,
+            base_url=ep.base_url,
+            no_auth=ep.no_auth,
+        )
         self.started = None
 
     def _elapsed(self):

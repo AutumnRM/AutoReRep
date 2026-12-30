@@ -42,20 +42,23 @@ class ResearchInput(BaseModel):
         return self
 
 
-def new_run(spec, model):
+def new_run(spec, model, *, endpoint=None):
     if spec.upload and not spec.initialization and spec.seed is None:
         raise ValueError("请提供上传数据对应的原始实验种子。")
     now = timestamp()
     fields = spec.model_dump()
     fields["title"] = spec.title or spec.question[:48]
-    return dict(**fields, id=uuid4().hex, created_at=now, updated_at=now,
-                model="本地策略" if spec.mode == "offline" else model,
-                status="queued", stage="ground", next="ground", round=0, summary="等待本地计算",
-                usage={"requests": 0, "tokens": 0}, interactions=[], events=[], card=None,
-                hypotheses=[], routes=[], experiments=[], directions=[], validated=[],
-                conclusion="", error=None, model_issue=None,
-                budget=dict(limit=spec.rounds, used=0, remaining=spec.rounds, completed=0, eligible=0,
-                            active_seconds=0., max_minutes=spec.max_minutes, holdout_used=False))
+    record = dict(**fields, id=uuid4().hex, created_at=now, updated_at=now,
+                  model="本地策略" if spec.mode == "offline" else model,
+                  status="queued", stage="ground", next="ground", round=0, summary="等待本地计算",
+                  usage={"requests": 0, "tokens": 0}, interactions=[], events=[], card=None,
+                  hypotheses=[], routes=[], experiments=[], directions=[], validated=[],
+                  conclusion="", error=None, model_issue=None,
+                  budget=dict(limit=spec.rounds, used=0, remaining=spec.rounds, completed=0, eligible=0,
+                              active_seconds=0., max_minutes=spec.max_minutes, holdout_used=False))
+    if spec.mode != "offline" and endpoint is not None:
+        record["model_endpoint"] = endpoint.to_dict() if hasattr(endpoint, "to_dict") else dict(endpoint)
+    return record
 
 
 OBJECTIVES = {

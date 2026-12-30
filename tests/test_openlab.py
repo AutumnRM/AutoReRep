@@ -21,8 +21,9 @@ from tools.check_open_study import check
 class Writer:
     """A test double never used by the app or live assessments."""
 
-    def __init__(self, *args):
+    def __init__(self, *args, **kwargs):
         self.questions = []
+        self.endpoint = kwargs
 
     def design(self, r):
         self.questions.append(r["lab"]["next_question"])
@@ -106,6 +107,12 @@ def test_adaptive_and_one_shot(lab):
     r = job.run(r)
     assert r["validated"] == ["D1"]
     assert r["lab"]["target"]["audit"]["level"] == "A"
+    assert job.agent.endpoint == dict(
+        provider="deepseek",
+        protocol="openai_chat",
+        base_url="https://api.deepseek.com",
+        no_auth=False,
+    )
     assert job.agent.questions == ["", "q-E1"]
     roles = read_json(job.root / "roles.json")
     assert sum(map(len, roles.values())) == len(set(sum(roles.values(), []))) == 240

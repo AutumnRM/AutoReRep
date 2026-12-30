@@ -113,7 +113,7 @@ def router(ws, jobs):
         rid = study["id"]
         if rid in jobs.active:
             raise HTTPException(409, "研究仍在运行。")
-        if not ws.key_for(study["model"]):
+        if not ws.key_for_endpoint(ws.endpoint_for_run(study)):
             raise HTTPException(422, "请先在设置中配置所选模型。")
         if study.get("lab", {}).get("kind") == "autonomous":
             study["max_minutes"] = study["minutes"]
@@ -386,7 +386,7 @@ def router(ws, jobs):
     @api.post("/runs/{rid}/verify-implementation")
     def verify(rid: str):
         """Add the same source check to an already scored study, without executing it."""
-        from ..advisor import model_client
+        from ..advisor import model_client, open_model_client
         from .implementation_review import review
 
         with jobs.lock:
@@ -398,14 +398,19 @@ def router(ws, jobs):
                 return visible(s)
             if rid in jobs.active:
                 raise HTTPException(409, "A review is already in progress.")
-            key = ws.key_for(s["model"])
+            ep = ws.endpoint_for_run(s)
+            key = ws.key_for_endpoint(ep)
             if not key:
                 raise HTTPException(422, "Model credentials are unavailable.")
             pause = Event()
             jobs.active[rid] = pause
         try:
             agent = ProjectAgent(
-                ws, jobs.kb, s, pause, client=model_client(key, s["model"])
+                ws,
+                jobs.kb,
+                s,
+                pause,
+                client=open_model_client(model_client, key, ep),
             )
             review(agent)
             ws.save(s)

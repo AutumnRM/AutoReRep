@@ -586,10 +586,11 @@ def generate(ws, s, *, client=None, rewrite=False, focus="", recheck=False):
             return saved
         model = s["model"] if client is not None else ws.config["model"]
         if client is None:
-            key = ws.key_for(model)
+            ep = ws.endpoint()
+            key = ws.key_for_endpoint(ep)
             if not key or ws.config.get("mode") == "offline":
                 raise advisor.ModelUnavailable("A connected model is required.")
-            client = advisor.model_client(key, model)
+            client = advisor.open_model_client(advisor.model_client, key, ep)
         packet = build_packet(s)
         inputs = review.snapshot(folder, s)
         rows = review.collect(folder, s, inputs, packet)

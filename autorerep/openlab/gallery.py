@@ -1,5 +1,6 @@
 """A read-only projection of already scored samples, plus an optional presentation agent."""
 
+import inspect
 import re
 from typing import Literal
 from zipfile import BadZipFile
@@ -375,12 +376,32 @@ def _context(g, audit, observations, task, review):
     }
 
 
-def _curate(ws, context, model=None):
-    model = model or ws.config["model"]
-    key = ws.key_for(model) if hasattr(ws, "key_for") else ws.key
+def _curate(ws, context, model=None, *, run=None, endpoint=None):
+    if endpoint is not None:
+        ep = endpoint
+    elif run is not None and hasattr(ws, "endpoint_for_run"):
+        ep = ws.endpoint_for_run(run)
+    elif hasattr(ws, "endpoint"):
+        ep = ws.endpoint(model)
+    else:
+        ep = None
+    model = ep.model if ep is not None else (model or ws.config["model"])
+    key = (
+        ws.key_for_endpoint(ep)
+        if ep is not None and hasattr(ws, "key_for_endpoint")
+        else (ws.key_for(model) if hasattr(ws, "key_for") else ws.key)
+    )
     if not key:
         raise ModelUnavailable("尚未配置 模型服务，已保留原始样本。")
-    scientist = Scientist(key, model, None)
+    scientist = Scientist(
+        key,
+        model,
+        None,
+        provider=ep.provider if ep else None,
+        protocol=ep.protocol if ep else None,
+        base_url=ep.base_url if ep else None,
+        no_auth=ep.no_auth if ep else False,
+    )
     record = {"usage": {"requests": 0, "tokens": 0}, "model": model}
     messages = [
         SystemMessage(
@@ -456,11 +477,25 @@ def prepare(ws, run, *, regenerate=False, trial_id=None):
         }
     path = folder / ((trial["id"] + "." if structured else "") + "gallery.layout.json")
     if regenerate:
-        layout = (
-            _curate(ws, context, run.get("model"))
-            if structured
-            else _curate(ws, context)
-        )
+        if structured:
+            ep = (
+                ws.endpoint_for_run(run)
+                if hasattr(ws, "endpoint_for_run")
+                else None
+            )
+            try:
+                params = inspect.signature(_curate).parameters
+            except (TypeError, ValueError):
+                params = {}
+            accepts_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+            if accepts_kw or {"run", "endpoint"}.issubset(params):
+                layout = _curate(ws, context, run.get("model"), run=run, endpoint=ep)
+            else:
+                layout = _curate(ws, context, run.get("model"))
+        else:
+            layout = _curate(ws, context)
         save_json(path, layout)
     elif path.is_file():
         try:

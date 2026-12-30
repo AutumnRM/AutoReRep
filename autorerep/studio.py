@@ -10,7 +10,7 @@ from zipfile import BadZipFile
 from fastapi import APIRouter, Form, HTTPException, UploadFile
 from pydantic import BaseModel, Field
 
-from .advisor import model_client, model_error
+from .advisor import model_client, model_error, open_model_client
 from .local import read_json, save_json, timestamp
 from .materials import initialize, visual_data
 from .uploads import stage, store_npz
@@ -152,8 +152,13 @@ def studio_router(ws, lock):
         if not ws.key:
             raise HTTPException(422, "请在本地设置中添加 模型服务 密钥。")
         data, saved = _projection(ws, rid, request.experiment)
+        ep = ws.endpoint()
         try:
-            brief = visualize(model_client(ws.key, ws.config["model"]), data, request.question)
+            brief = visualize(
+                open_model_client(model_client, ws.key, ep),
+                data,
+                request.question,
+            )
         except Exception as exc:
             raise HTTPException(502, model_error(exc) + "，请稍后重试。") from None
         with lock:

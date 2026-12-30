@@ -1,6 +1,7 @@
 """The open experiment branch of the local research graph."""
 
 from copy import deepcopy
+import inspect
 from threading import Event
 from time import monotonic
 
@@ -61,7 +62,8 @@ def begin(ws, kb, spec, *, runtime=None, structured=False):
     spec.mode = "model"
     if spec.dataset == "digits_geometry":
         spec.goal = "diagnosis"
-    r = new_run(spec, ws.config["model"])
+    ep = ws.endpoint()
+    r = new_run(spec, ep.model, endpoint=ep)
     r["engine_version"] = "1.0"
     r["research"] = continuity.empty()
     r["evidence"] = []
@@ -257,7 +259,36 @@ class OpenResearch:
     def __init__(self, workspace, kb, run, pause=None, client=None):
         self.ws, self.kb, self.root = workspace, kb, workspace.folder(run["id"])
         self.pause = pause or Event()
-        self.agent = Scientist(workspace.key_for(run["model"]), run["model"], kb, client)
+        ep = (
+            workspace.endpoint_for_run(run)
+            if hasattr(workspace, "endpoint_for_run")
+            else None
+        )
+        key = (
+            workspace.key_for_endpoint(ep)
+            if ep is not None and hasattr(workspace, "key_for_endpoint")
+            else workspace.key_for(run["model"])
+        )
+        try:
+            params = inspect.signature(Scientist).parameters
+        except (TypeError, ValueError):
+            params = {}
+        accepts_endpoint = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        ) or {"provider", "protocol", "base_url"}.issubset(params)
+        if ep is not None and accepts_endpoint:
+            self.agent = Scientist(
+                key,
+                ep.model,
+                kb,
+                client,
+                provider=ep.provider,
+                protocol=ep.protocol,
+                base_url=ep.base_url,
+                no_auth=ep.no_auth,
+            )
+        else:
+            self.agent = Scientist(key, run["model"], kb, client)
         self.active = 0.0
 
     def save(self, t, name, obj):

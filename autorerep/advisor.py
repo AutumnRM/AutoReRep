@@ -1,16 +1,32 @@
 """Short, separate LangChain interactions. Only the research graph admits evidence."""
+import inspect
 import json
 from typing import Literal
 from urllib.error import HTTPError
+from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
+import httpx
 from langchain.tools import tool
 from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
-from langchain_openai import ChatOpenAI
 from pydantic import BaseModel, Field, ValidationError
 
 from . import literature
+from .llm import (
+    ANTHROPIC_BASE_URL,
+    ANTHROPIC_VERSION,
+    DEEPSEEK_BASE_URL,
+    GEMINI_BASE_URL,
+    NO_AUTH_SENTINEL,
+    OPENAI_BASE_URL,
+    _anthropic_url,
+    _gemini_root,
+    build_chat_model,
+    resolve_endpoint,
+)
 from .local import openai_model
+
+_DEFAULT_URLOPEN = urlopen
 
 
 class ModelUnavailable(ValueError):
@@ -19,24 +35,143 @@ class ModelUnavailable(ValueError):
 STRATEGIES = {"subspace": ("M-F03-006", "M-F11-001"), "channel": ("M-F10-002", "M-F03-009")}
 NAMES = {"subspace": "低秩子空间", "channel": "通道筛选"}
 
-API = "https://api.deepseek.com"
-OPENAI = "https://api.openai.com/v1"
+API = DEEPSEEK_BASE_URL
+OPENAI = OPENAI_BASE_URL
+ANTHROPIC = ANTHROPIC_BASE_URL
+GEMINI = GEMINI_BASE_URL
 
 
-def check_model(key, model):
-    if not key:
-        return dict(ok=False, message="请先输入密钥或配置环境变量。")
+def _get_json(url, headers):
+    if urlopen is _DEFAULT_URLOPEN:
+        res = httpx.get(url, headers=headers, timeout=10.0, follow_redirects=True)
+        res.raise_for_status()
+        return res.json()
+    req = Request(url, headers=headers)
+    with urlopen(req, timeout=10) as res:
+        return json.load(res)
+
+
+_MAX_MODEL_PAGES = 20
+
+
+def _append_query(url, params):
+    if not params:
+        return url
+    sep = "&" if "?" in url else "?"
+    return url + sep + urlencode(params)
+
+
+def list_models(
+    key, *, provider=None, protocol=None, base_url=None, model="", no_auth=False
+):
+    endpoint = resolve_endpoint(
+        model,
+        provider=provider,
+        protocol=protocol,
+        base_url=base_url,
+        no_auth=no_auth,
+    )
+    effective_key = "" if endpoint.no_auth or key == NO_AUTH_SENTINEL else (key or "")
+    if not effective_key and not endpoint.no_auth:
+        return dict(ok=False, models=[], message="请先输入密钥或配置环境变量。")
     try:
-        req = Request((OPENAI if openai_model(model) else API) + "/models", headers={"Authorization": "Bearer " + key})
-        with urlopen(req, timeout=10) as res:
-            models = [x["id"] for x in json.load(res)["data"]]
+        raw = []
+        if endpoint.protocol == "anthropic_messages":
+            base = _anthropic_url(endpoint.base_url, "models")
+            headers = {"anthropic-version": ANTHROPIC_VERSION}
+            if effective_key:
+                headers["x-api-key"] = effective_key
+            after_id = None
+            seen_cursors = set()
+            for _ in range(_MAX_MODEL_PAGES):
+                url = _append_query(base, {"after_id": after_id} if after_id else None)
+                data = _get_json(url, headers)
+                page = [
+                    x["id"]
+                    for x in data.get("data", [])
+                    if isinstance(x, dict) and x.get("id")
+                ]
+                raw.extend(page)
+                last_id = data.get("last_id")
+                if not data.get("has_more") or not last_id or last_id in seen_cursors:
+                    break
+                seen_cursors.add(last_id)
+                after_id = last_id
+        elif endpoint.protocol == "google_gemini":
+            base = _gemini_root(endpoint.base_url) + "/models"
+            headers = {"x-goog-api-key": effective_key} if effective_key else {}
+            page_token = None
+            seen_tokens = set()
+            for _ in range(_MAX_MODEL_PAGES):
+                url = _append_query(
+                    base, {"pageToken": page_token} if page_token else None
+                )
+                data = _get_json(url, headers)
+                page = [
+                    x["name"].removeprefix("models/")
+                    for x in data.get("models", [])
+                    if isinstance(x, dict) and x.get("name")
+                ]
+                raw.extend(page)
+                next_token = data.get("nextPageToken")
+                if not next_token or next_token in seen_tokens:
+                    break
+                seen_tokens.add(next_token)
+                page_token = next_token
+        else:
+            headers = {"Authorization": "Bearer " + effective_key} if effective_key else {}
+            data = _get_json(endpoint.base_url + "/models", headers)
+            raw = [
+                x["id"]
+                for x in data["data"]
+                if isinstance(x, dict) and x.get("id")
+            ]
     except HTTPError as exc:
-        return dict(ok=False, message="鉴权失败，请更换密钥。" if exc.code == 401 else f"服务返回 HTTP {exc.code}。")
-    except (OSError, KeyError, TypeError, ValueError):
-        return dict(ok=False, message="未能读取模型列表，请检查网络和密钥格式。")
-    if model not in models:
-        return dict(ok=False, message=f"密钥可用，列表中没有 {model}。")
-    return dict(ok=True, message=f"鉴权成功，模型列表包含 {model}。")
+        if exc.code in (401, 403):
+            return dict(ok=False, models=[], message="鉴权失败，请更换密钥。")
+        if exc.code in (404, 405) and endpoint.provider == "custom":
+            return dict(ok=False, models=[], message=f"端点未提供模型列表接口（HTTP {exc.code}），请确认地址与协议。")
+        return dict(ok=False, models=[], message=f"服务返回 HTTP {exc.code}。")
+    except httpx.HTTPStatusError as exc:
+        code = exc.response.status_code
+        if code in (401, 403):
+            return dict(ok=False, models=[], message="鉴权失败，请更换密钥。")
+        if code in (404, 405) and endpoint.provider == "custom":
+            return dict(ok=False, models=[], message=f"端点未提供模型列表接口（HTTP {code}），请确认地址与协议。")
+        return dict(ok=False, models=[], message=f"服务返回 HTTP {code}。")
+    except (OSError, httpx.HTTPError, KeyError, TypeError, ValueError):
+        return dict(ok=False, models=[], message="未能读取模型列表，请检查网络和密钥格式。")
+    models = list(dict.fromkeys(raw))
+    return dict(ok=True, models=models, message=f"已获取 {len(models)} 个可用模型。")
+
+
+def check_model(
+    key, model, *, provider=None, protocol=None, base_url=None, no_auth=False
+):
+    endpoint = resolve_endpoint(
+        model,
+        provider=provider,
+        protocol=protocol,
+        base_url=base_url,
+        no_auth=no_auth,
+    )
+    if not endpoint.model:
+        return dict(ok=False, message="请先输入模型 ID。")
+    listed = list_models(
+        key,
+        provider=endpoint.provider,
+        protocol=endpoint.protocol,
+        base_url=endpoint.base_url,
+        model=endpoint.model,
+        no_auth=endpoint.no_auth,
+    )
+    if not listed["ok"]:
+        return dict(ok=False, message=listed["message"])
+    short = endpoint.model.removeprefix("models/")
+    found = endpoint.model in listed["models"] or short in listed["models"]
+    if not found:
+        return dict(ok=False, message=f"密钥可用，列表中没有 {endpoint.model}。")
+    return dict(ok=True, message=f"鉴权成功，模型列表包含 {endpoint.model}。")
 
 
 class Reference(BaseModel):
@@ -134,26 +269,95 @@ def research_tools(kb):
     return {t.name: t for t in [search_units, read_method]}
 
 
-def model_client(key, model):
-    if openai_model(model):
-        return ChatOpenAI(model=model, api_key=key, base_url=OPENAI, timeout=240,
-                          max_retries=1, use_responses_api=True, output_version="v0", store=False)
-    return ChatOpenAI(model=model, api_key=key, base_url=API, timeout=85,
-                      max_retries=1, extra_body={"thinking": {"type": "disabled"}})
+def model_client(
+    key,
+    model,
+    *,
+    provider=None,
+    protocol=None,
+    base_url=None,
+    no_auth=False,
+    http_client=None,
+):
+    return build_chat_model(
+        key,
+        model,
+        provider=provider,
+        protocol=protocol,
+        base_url=base_url,
+        no_auth=no_auth,
+        http_client=http_client,
+    )
+
+
+def open_model_client(factory, key, endpoint):
+    """Pass full endpoint metadata when `factory` accepts it, while keeping 2-arg test stubs working."""
+    try:
+        params = inspect.signature(factory).parameters
+    except (TypeError, ValueError):
+        params = {}
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    if has_var_kw or {"provider", "protocol", "base_url"}.issubset(params):
+        kwargs = dict(
+            provider=endpoint.provider,
+            protocol=endpoint.protocol,
+            base_url=endpoint.base_url,
+        )
+        if has_var_kw or "no_auth" in params:
+            kwargs["no_auth"] = endpoint.no_auth
+        return factory(key, endpoint.model, **kwargs)
+    return factory(key, endpoint.model)
 
 
 def model_error(exc):
     code = getattr(exc, "status_code", None)
-    detail = {401: "密钥鉴权失败", 402: "余额不足", 429: "服务限流", 400: "请求参数不受支持"}
+    if code is None:
+        resp = getattr(exc, "response", None)
+        code = getattr(resp, "status_code", None)
+    detail = {
+        401: "密钥鉴权失败",
+        402: "余额不足",
+        403: "无权访问该模型或端点",
+        404: "端点或模型不存在",
+        429: "服务限流",
+        400: "请求参数不受支持",
+    }
     return f"API {code or type(exc).__name__} · {detail.get(code, '请求未完成')}"
 
 
 class Advisor:
-    def __init__(self, key, model, kb, client=None):
+    def __init__(
+        self,
+        key,
+        model,
+        kb,
+        client=None,
+        *,
+        provider=None,
+        protocol=None,
+        base_url=None,
+        no_auth=False,
+    ):
         self.kb = kb
         self.client = client
         self.key = key
         self.model = model
+        self.provider = provider
+        self.protocol = protocol
+        self.base_url = base_url
+        self.no_auth = no_auth
+
+    def _ensure_client(self):
+        if self.client is None:
+            ep = resolve_endpoint(
+                self.model,
+                provider=self.provider,
+                protocol=self.protocol,
+                base_url=self.base_url,
+                no_auth=self.no_auth,
+            )
+            self.client = open_model_client(model_client, self.key, ep)
+        return self.client
 
     def ask(self, run, role, instruction, context, schema, *, tools=False, review=None):
         strict = run["mode"] == "model"
@@ -169,8 +373,7 @@ class Advisor:
         record = {"role": role, "round": run["round"], "tools": [], "calls": []}
         run["interactions"].append(record)
         try:
-            if self.client is None:
-                self.client = model_client(self.key, self.model)
+            self._ensure_client()
             messages = [SystemMessage(content=GUIDE + "\n" + instruction),
                         HumanMessage(content=compact(context))]
             if strict and tools:
@@ -302,7 +505,7 @@ class Advisor:
                     HumanMessage(content=compact(spec))]
         for _ in range(2):
             try:
-                self.client = self.client or model_client(self.key, self.model)
+                self._ensure_client()
                 response = self._call(self.client.bind_tools([execute_trial]), messages, run)
             except Exception as exc:
                 record["issue"] = model_error(exc)

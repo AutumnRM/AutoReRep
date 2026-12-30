@@ -49,8 +49,11 @@ def _compression_run(ws, spec):
         raise HTTPException(422, "此数据或单元需要选择代码实验。")
     if "mode" not in spec.model_fields_set:
         spec.mode = ws.config["mode"]
+    ep = ws.endpoint()
     if spec.initialization:
-        return bind_initialization(ws, spec, new_run(spec, ws.config["model"]))
+        return bind_initialization(
+            ws, spec, new_run(spec, ep.model, endpoint=ep)
+        )
     if spec.dataset == "npz":
         if not spec.upload or not (ws.uploads / (spec.upload + ".npz")).is_file():
             raise HTTPException(422, "请先导入 NPZ 文件。")
@@ -58,7 +61,7 @@ def _compression_run(ws, spec):
         spec.upload = None
     if spec.dataset == "kmnist" and not kmnist_available():
         raise HTTPException(422, "请配置本机 KMNIST 训练数据目录。")
-    return new_run(spec, ws.config["model"])
+    return new_run(spec, ep.model, endpoint=ep)
 
 
 def _bind_upload(ws, spec):
