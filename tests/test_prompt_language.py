@@ -76,7 +76,20 @@ def test_intake_and_display_language_do_not_change_scientific_output(monkeypatch
         return answer
 
     monkeypatch.setattr(scientist.Scientist, "respond", reply)
-    ws = SimpleNamespace(key="offline", config={"model": "offline"})
+    from autorerep.llm import resolve_endpoint
+
+    offline_ep = resolve_endpoint(
+        "offline",
+        provider="custom",
+        protocol="openai_chat",
+        base_url="http://127.0.0.1:11434/v1",
+        no_auth=True,
+    )
+    ws = SimpleNamespace(
+        key="offline",
+        config={"model": "offline"},
+        endpoint=lambda: offline_ep,
+    )
     draft = dict(facts={}, task="classification", messages=[], usage={})
     intake.advise(ws, draft, intake.Message(message=question, locale=locale))
     assert draft["directions"][0]["objective"] == "Compare layers."

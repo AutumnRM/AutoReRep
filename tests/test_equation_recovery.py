@@ -3,6 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from autorerep.llm import resolve_endpoint
 from autorerep.openlab import equation_repair, math_review
 from autorerep.openlab.operator_proof import compile_reference
 
@@ -24,8 +25,11 @@ def displacement(state,h):
         "math_review": math_review.initialize(),
         "profile": {"site": "feature", "n": 80},
     }
+    ep = resolve_endpoint("deepseek-flash")
     s = {
         "goal": "Improve the original model.",
+        "model": ep.model,
+        "model_endpoint": ep.to_dict(),
         "benchmark": {
             "inquiry": q,
             "design": {"cards": []},
@@ -34,8 +38,10 @@ def displacement(state,h):
         "events": [],
     }
 
+    bound_options = []
+
     def bind(**options):
-        assert options["extra_body"]["thinking"]["type"] == "enabled"
+        bound_options.append(options)
         return options
 
     def invoke(model, messages, role):
@@ -47,6 +53,12 @@ def displacement(state,h):
 
     a = SimpleNamespace(
         s=s,
+        ws=SimpleNamespace(
+            endpoint_for_run=lambda run: resolve_endpoint(
+                run["model"], **(run.get("model_endpoint") or {})
+            )
+        ),
+        bound_options=bound_options,
         base=tmp_path,
         root=root,
         tools={"diagnose_operator": SimpleNamespace(args={})},
@@ -68,6 +80,7 @@ def test_repair_uses_same_tools_without_direct_scoring_access(project):
     assert packet["failed"]["id"] == "R2"
     assert "bindings" in packet
     write, registration = equation_repair.solve(project, packet)
+    assert project.bound_options[-1]["extra_body"] == {"thinking": {"type": "enabled"}}
     assert write["name"] == "write_file" and write["args"]["path"] == "candidate.py"
     assert registration["name"] == "diagnose_operator"
     assert not project.s["benchmark"]["inquiry"]["math_review"]["checks"]
@@ -124,6 +137,21 @@ def test_functional_and_mutating_group_sums_preserve_order():
     rendered = compile_reference(law, fit)
     assert "_update_1 = m.index_add_(0, y, h)" in rendered
     assert "[_eq_2_m[j] for j in range(3)]" in rendered
+
+
+def test_repair_omits_deepseek_thinking_for_non_deepseek_endpoint(project):
+    other = resolve_endpoint(
+        "claude-sonnet-4-5",
+        provider="custom",
+        protocol="anthropic_messages",
+        base_url="https://api.anthropic.com",
+    )
+    project.s["model"] = other.model
+    project.s["model_endpoint"] = other.to_dict()
+    packet = equation_repair.focus(project)
+    write, registration = equation_repair.solve(project, packet)
+    assert "extra_body" not in project.bound_options[-1]
+    assert write["name"] == "write_file" and registration["name"] == "diagnose_operator"
 
 
 def test_malformed_model_json_cannot_run_a_program(project):
