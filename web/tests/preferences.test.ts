@@ -169,27 +169,68 @@ describe('Model settings state', () => {
     })
   })
 
-  it('preserves apiKey when switching protocol on the same custom host and clears it on host change', async () => {
+  it('isolates credential slot across path, scheme, hostname, and port while reusing on protocol-only change', async () => {
     const state = useModelSettings(
       baseSettings({
+        connected: true,
         provider: 'custom',
         protocol: 'openai_chat',
-        base_url: 'https://relay-a.example/v1',
+        base_url: 'https://relay.example/proj-a/v1',
         model: 'custom-model',
       }),
     )
 
-    state.apiKey.value = 'sk-relay-a'
-    await nextTick()
+    expect(state.knownKey.value).toBe(true)
+    const originalSlot = state.keySlot.value
 
-    // Same host, different protocol -> keep typed key
+    // Same base URL (including equivalent default :443 & trailing slash) + protocol change -> reused
+    state.apiKey.value = 'sk-proj-a'
+    await nextTick()
     state.onProtocolChange('openai_responses')
     await nextTick()
-    expect(state.baseUrl.value).toBe('https://relay-a.example/v1')
-    expect(state.apiKey.value).toBe('sk-relay-a')
+    expect(state.baseUrl.value).toBe('https://relay.example/proj-a/v1')
+    expect(state.keySlot.value).toBe(originalSlot)
+    expect(state.knownKey.value).toBe(true)
+    expect(state.apiKey.value).toBe('sk-proj-a')
 
-    // Different host -> clear typed key so it cannot leak across hosts
-    state.baseUrl.value = 'https://relay-b.example/v1'
+    state.baseUrl.value = 'https://RELAY.EXAMPLE:443/proj-a/v1/'
+    await nextTick()
+    expect(state.keySlot.value).toBe(originalSlot)
+    expect(state.apiKey.value).toBe('sk-proj-a')
+
+    // Same host, different project path + protocol change -> isolated
+    state.baseUrl.value = 'https://relay.example/proj-b/v1'
+    state.onProtocolChange('openai_chat')
+    await nextTick()
+    expect(state.keySlot.value).not.toBe(originalSlot)
+    expect(state.knownKey.value).toBe(false)
+    expect(state.apiKey.value).toBe('')
+
+    // Reset to proj-a, then HTTPS -> HTTP (same hostname, no explicit ports) -> isolated
+    state.baseUrl.value = 'https://relay.example/proj-a/v1'
+    await nextTick()
+    state.apiKey.value = 'sk-https'
+    await nextTick()
+    state.baseUrl.value = 'http://relay.example/proj-a/v1'
+    state.onProtocolChange('openai_responses')
+    await nextTick()
+    expect(state.keySlot.value).not.toBe(originalSlot)
+    expect(state.knownKey.value).toBe(false)
+    expect(state.apiKey.value).toBe('')
+
+    // Different hostname -> isolated
+    state.apiKey.value = 'sk-host-1'
+    await nextTick()
+    state.baseUrl.value = 'https://other-relay.example/proj-a/v1'
+    await nextTick()
+    expect(state.apiKey.value).toBe('')
+
+    // Different explicit port -> isolated
+    state.baseUrl.value = 'https://relay.example:8443/proj-a/v1'
+    await nextTick()
+    state.apiKey.value = 'sk-8443'
+    await nextTick()
+    state.baseUrl.value = 'https://relay.example:9443/proj-a/v1'
     await nextTick()
     expect(state.apiKey.value).toBe('')
   })

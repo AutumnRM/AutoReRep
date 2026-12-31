@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import posixpath
 import re
 from dataclasses import dataclass
 from time import sleep
@@ -174,9 +175,27 @@ def resolve_endpoint(
     no_auth: bool | None = None,
 ) -> ModelEndpoint:
     clean_model = (model or "").strip()
-    resolved_provider: ProviderName = (
-        provider if provider in PROVIDERS else infer_provider(clean_model)
-    )
+    clean_url = (base_url or "").strip().rstrip("/")
+    if provider in PROVIDERS:
+        resolved_provider: ProviderName = provider
+    else:
+        inferred = infer_provider(clean_model)
+        if inferred in PRESETS:
+            preset = PRESETS[inferred]
+            custom_url = bool(
+                clean_url
+                and endpoint_scope(clean_url)
+                != endpoint_scope(str(preset["base_url"]))
+            )
+            custom_protocol = bool(
+                protocol in PROTOCOLS and protocol != preset["protocol"]
+            )
+            if custom_url or custom_protocol or bool(no_auth):
+                resolved_provider = "custom"
+            else:
+                resolved_provider = inferred
+        else:
+            resolved_provider = inferred
     if resolved_provider in PRESETS:
         # Presets lock protocol, official base URL, and require vendor credentials.
         preset = PRESETS[resolved_provider]
@@ -190,7 +209,7 @@ def resolve_endpoint(
     resolved_protocol: ProtocolName = (
         protocol if protocol in PROTOCOLS else infer_protocol(clean_model, "custom")
     )
-    resolved_url = (base_url or "").strip() or PROTOCOL_DEFAULTS[resolved_protocol]
+    resolved_url = clean_url or PROTOCOL_DEFAULTS[resolved_protocol]
     return ModelEndpoint(
         provider="custom",
         protocol=resolved_protocol,
@@ -202,6 +221,30 @@ def resolve_endpoint(
 
 def endpoint_host(base_url: str) -> str:
     return (urlsplit(base_url).netloc or "").lower()
+
+
+def endpoint_scope(base_url: str) -> str:
+    """Normalize scheme, hostname, effective port, and base path for credential scoping."""
+    raw = (base_url or "").strip()
+    parts = urlsplit(raw)
+    scheme = (parts.scheme or "").lower()
+    hostname = (parts.hostname or "").lower()
+    if not scheme or not hostname:
+        return raw.lower().rstrip("/")
+    try:
+        port = parts.port
+    except ValueError:
+        return raw.lower().rstrip("/")
+    if port is None:
+        port = 443 if scheme == "https" else 80 if scheme == "http" else None
+    host = f"[{hostname}]" if ":" in hostname else hostname
+    origin = f"{scheme}://{host}:{port}" if port is not None else f"{scheme}://{host}"
+    path = parts.path or ""
+    if path:
+        path = posixpath.normpath("/" + path.lstrip("/")).rstrip("/")
+        if path == "/":
+            path = ""
+    return f"{origin}{path}"
 
 
 def is_deepseek_endpoint(endpoint: ModelEndpoint) -> bool:
@@ -224,8 +267,8 @@ def env_key_names(endpoint: ModelEndpoint) -> tuple[str, ...]:
 
 
 def key_slot(endpoint: ModelEndpoint) -> str:
-    """Scope credentials by provider and normalized host:port."""
-    return f"{endpoint.provider}|{endpoint_host(endpoint.base_url)}"
+    """Scope credentials by provider, normalized origin (scheme/host/port), and base path."""
+    return f"{endpoint.provider}|{endpoint_scope(endpoint.base_url)}"
 
 
 def _strip_json_fence(text: str) -> str:
@@ -655,6 +698,9 @@ def _format_gemini_messages(
     return "\n\n".join(system_parts), contents
 
 
+_NOOP_AUTH = httpx.Auth()
+
+
 def _post_with_retry(
     url: str,
     payload: dict[str, Any],
@@ -663,9 +709,17 @@ def _post_with_retry(
     timeout: float,
     max_retries: int,
     http_client: httpx.Client | None,
+    no_auth: bool = False,
 ) -> dict[str, Any]:
     def send_once(client: httpx.Client) -> dict[str, Any]:
-        res = client.post(url, json=payload, headers=headers, timeout=timeout)
+        if no_auth:
+            req = client.build_request(
+                "POST", url, json=payload, headers=headers, timeout=timeout
+            )
+            req.headers.pop("authorization", None)
+            res = client.send(req, auth=_NOOP_AUTH)
+        else:
+            res = client.post(url, json=payload, headers=headers, timeout=timeout)
         res.raise_for_status()
         return res.json()
 
@@ -674,7 +728,10 @@ def _post_with_retry(
         try:
             if http_client is not None:
                 return send_once(http_client)
-            with httpx.Client(timeout=timeout) as client:
+            client_kwargs: dict[str, Any] = {"timeout": timeout}
+            if no_auth:
+                client_kwargs["auth"] = _NOOP_AUTH
+            with httpx.Client(**client_kwargs) as client:
                 return send_once(client)
         except httpx.HTTPStatusError as exc:
             if attempt + 1 < attempts and exc.response.status_code in _RETRYABLE_STATUS:
@@ -746,6 +803,7 @@ class AnthropicMessagesChatModel(BaseChatModel):
             timeout=timeout,
             max_retries=self.max_retries,
             http_client=self.http_client,
+            no_auth=self.no_auth,
         )
 
     def _generate(
@@ -883,6 +941,7 @@ class GoogleGeminiChatModel(BaseChatModel):
             timeout=timeout,
             max_retries=self.max_retries,
             http_client=self.http_client,
+            no_auth=self.no_auth,
         )
 
     def _generate(
@@ -1024,14 +1083,14 @@ def _strip_auth_header(request: httpx.Request) -> None:
 
 
 class _NoAuthForwardTransport(httpx.BaseTransport):
-    """Forward requests through a caller-supplied httpx.Client without sending Authorization."""
+    """Forward requests through a caller-supplied httpx.Client without sending auth."""
 
     def __init__(self, client: httpx.Client):
         self._client = client
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
         request.headers.pop("authorization", None)
-        return self._client.send(request)
+        return self._client.send(request, auth=_NOOP_AUTH)
 
 
 def _openai_http_kwargs(
@@ -1046,10 +1105,12 @@ def _openai_http_kwargs(
             kwargs["http_client"] = httpx.Client(
                 transport=_NoAuthForwardTransport(http_client),
                 timeout=timeout,
+                auth=_NOOP_AUTH,
             )
         else:
             kwargs["http_client"] = httpx.Client(
                 timeout=timeout,
+                auth=_NOOP_AUTH,
                 event_hooks={"request": [_strip_auth_header]},
             )
     elif http_client is not None:

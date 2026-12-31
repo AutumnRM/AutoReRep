@@ -1255,3 +1255,351 @@ def test_advisor_retrieve_recovers_from_invalid_tool_calls():
     assert len(ai_turns) == 1
     assert not ai_turns[0].additional_kwargs.get("tool_calls")
     assert not ai_turns[0].tool_calls
+
+
+def test_credential_scope_isolates_path_scheme_host_port_and_preserves_saved_run(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("AUTOREREP_KB", "")
+    monkeypatch.delenv("AUTOREREP_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+
+    ws = Workspace(tmp_path)
+    ws.update(
+        {
+            "provider": "custom",
+            "protocol": "openai_chat",
+            "base_url": "https://relay.example/proj-a/v1",
+            "model": "shared-model",
+            "api_key": "KEY_A",
+        }
+    )
+    saved_run = new_run(
+        ResearchInput(question="PCA", mode="model"),
+        ws.config["model"],
+        endpoint=ws.endpoint(),
+    )
+
+    # 1. Same base URL (including default :443 / trailing slash) + protocol change -> reused
+    assert (
+        ws.key_for_endpoint(
+            llm.resolve_endpoint(
+                "shared-model",
+                provider="custom",
+                protocol="openai_responses",
+                base_url="https://RELAY.EXAMPLE:443/proj-a/v1/",
+            )
+        )
+        == "KEY_A"
+    )
+
+    # 2. Same host, different project path + protocol change -> isolated
+    assert (
+        ws.key_for_endpoint(
+            llm.resolve_endpoint(
+                "shared-model",
+                provider="custom",
+                protocol="openai_responses",
+                base_url="https://relay.example/proj-b/v1",
+            )
+        )
+        == ""
+    )
+
+    # 3. HTTPS -> HTTP, same hostname, no explicit ports + protocol change -> isolated
+    assert (
+        ws.key_for_endpoint(
+            llm.resolve_endpoint(
+                "shared-model",
+                provider="custom",
+                protocol="openai_responses",
+                base_url="http://relay.example/proj-a/v1",
+            )
+        )
+        == ""
+    )
+
+    # 4. Different hostname + protocol change -> isolated
+    assert (
+        ws.key_for_endpoint(
+            llm.resolve_endpoint(
+                "shared-model",
+                provider="custom",
+                protocol="openai_responses",
+                base_url="https://other-relay.example/proj-a/v1",
+            )
+        )
+        == ""
+    )
+
+    # 5. Different explicit port + protocol change -> isolated
+    ws.update(
+        {
+            "provider": "custom",
+            "protocol": "openai_chat",
+            "base_url": "https://relay.example:8443/proj-a/v1",
+            "model": "shared-model",
+            "api_key": "KEY_8443",
+        }
+    )
+    assert (
+        ws.key_for_endpoint(
+            llm.resolve_endpoint(
+                "shared-model",
+                provider="custom",
+                protocol="openai_responses",
+                base_url="https://relay.example:9443/proj-a/v1",
+            )
+        )
+        == ""
+    )
+
+    # Saving KEY_B for a different project path & protocol on the same host must NOT overwrite
+    # the saved run's credential resolution for project A.
+    ws.update(
+        {
+            "provider": "custom",
+            "protocol": "openai_responses",
+            "base_url": "https://relay.example/proj-b/v1",
+            "model": "shared-model",
+            "api_key": "KEY_B",
+        }
+    )
+    assert ws.key == "KEY_B"
+    assert ws.key_for_endpoint(ws.endpoint_for_run(saved_run)) == "KEY_A"
+
+
+def test_settings_models_and_check_honor_explicit_custom_url_with_and_without_provider(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("AUTOREREP_KB", "")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-official-openai")
+    monkeypatch.delenv("AUTOREREP_API_KEY", raising=False)
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+
+    ws = Workspace(tmp_path)
+    ws.update(
+        {
+            "provider": "custom",
+            "protocol": "openai_chat",
+            "base_url": "https://custom-proxy.example/proj-a/v1",
+            "model": "gpt-6.3-astra",
+            "api_key": "KEY_CUSTOM_A",
+        }
+    )
+
+    seen = []
+
+    def fake_open(req, timeout):
+        headers = {k.lower(): v for k, v in req.header_items()}
+        seen.append((req.full_url, headers.get("authorization", "")))
+        return io.BytesIO(b'{"data":[{"id":"gpt-6.3-astra"}]}')
+
+    monkeypatch.setattr(advisor, "urlopen", fake_open)
+
+    with TestClient(create_app(ws)) as c:
+        for path in ("/api/settings/models", "/api/settings/check"):
+            # Omitting provider while switching protocol on explicit custom URL keeps custom URL & key
+            seen.clear()
+            r1 = c.post(
+                path,
+                json={
+                    "model": "gpt-6.3-astra",
+                    "protocol": "openai_responses",
+                    "base_url": "https://custom-proxy.example/proj-a/v1",
+                },
+            )
+            assert r1.status_code == 200 and r1.json()["ok"]
+            assert seen == [
+                (
+                    "https://custom-proxy.example/proj-a/v1/models",
+                    "Bearer KEY_CUSTOM_A",
+                )
+            ]
+
+            # Explicit provider="custom" gives the same destination & key
+            seen.clear()
+            r2 = c.post(
+                path,
+                json={
+                    "provider": "custom",
+                    "model": "gpt-6.3-astra",
+                    "protocol": "openai_responses",
+                    "base_url": "https://custom-proxy.example/proj-a/v1",
+                },
+            )
+            assert r2.status_code == 200 and r2.json()["ok"]
+            assert seen == [
+                (
+                    "https://custom-proxy.example/proj-a/v1/models",
+                    "Bearer KEY_CUSTOM_A",
+                )
+            ]
+
+            # Omitting provider with a different custom project path uses caller key, never KEY_CUSTOM_A or OPENAI_API_KEY
+            seen.clear()
+            r3 = c.post(
+                path,
+                json={
+                    "model": "gpt-6.3-astra",
+                    "protocol": "openai_responses",
+                    "base_url": "https://custom-proxy.example/proj-b/v1",
+                    "api_key": "KEY_CUSTOM_B",
+                },
+            )
+            assert r3.status_code == 200 and r3.json()["ok"]
+            assert seen == [
+                (
+                    "https://custom-proxy.example/proj-b/v1/models",
+                    "Bearer KEY_CUSTOM_B",
+                )
+            ]
+
+            # Omitting provider AND api_key on a different custom project path must not reuse KEY_CUSTOM_A or OPENAI_API_KEY
+            seen.clear()
+            r4 = c.post(
+                path,
+                json={
+                    "model": "gpt-6.3-astra",
+                    "protocol": "openai_responses",
+                    "base_url": "https://custom-proxy.example/proj-b/v1",
+                },
+            )
+            assert r4.status_code == 200 and not r4.json()["ok"]
+            assert seen == []
+
+            # Explicit provider="openai" routes to official OpenAI with OPENAI_API_KEY
+            seen.clear()
+            r5 = c.post(
+                path,
+                json={
+                    "provider": "openai",
+                    "model": "gpt-6.3-astra",
+                },
+            )
+            assert r5.status_code == 200 and r5.json()["ok"]
+            assert seen == [
+                ("https://api.openai.com/v1/models", "Bearer sk-official-openai")
+            ]
+
+
+def test_no_auth_disables_preauthenticated_httpx_client_auth_with_positive_control():
+    seen = []
+
+    def handler(req):
+        headers = {k.lower(): v for k, v in req.headers.items()}
+        seen.append((req.url.path, headers))
+        if req.url.path.endswith("/chat/completions"):
+            return httpx.Response(
+                200,
+                json={
+                    "id": "chatcmpl-1",
+                    "object": "chat.completion",
+                    "created": 1200000,
+                    "model": "qwen3:32b",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "finish_reason": "stop",
+                            "message": {"role": "assistant", "content": "ok"},
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 2, "completion_tokens": 2, "total_tokens": 4},
+                },
+            )
+        if req.url.path.endswith("/responses"):
+            return httpx.Response(
+                200,
+                json={
+                    "id": "resp-1",
+                    "object": "response",
+                    "model": "qwen3:32b",
+                    "status": "completed",
+                    "output": [
+                        {
+                            "type": "message",
+                            "id": "msg-1",
+                            "status": "completed",
+                            "role": "assistant",
+                            "content": [{"type": "output_text", "text": "ok", "annotations": []}],
+                        }
+                    ],
+                    "usage": {"input_tokens": 2, "output_tokens": 2, "total_tokens": 4},
+                },
+            )
+        if req.url.path.endswith("/v1/messages"):
+            return httpx.Response(
+                200,
+                json={
+                    "id": "msg-ant",
+                    "model": "local-claude",
+                    "content": [{"type": "text", "text": "ok"}],
+                    "usage": {"input_tokens": 2, "output_tokens": 2},
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "modelVersion": "local-gemini",
+                "candidates": [
+                    {
+                        "finishReason": "STOP",
+                        "content": {"role": "model", "parts": [{"text": "ok"}]},
+                    }
+                ],
+                "usageMetadata": {
+                    "promptTokenCount": 2,
+                    "candidatesTokenCount": 2,
+                    "totalTokenCount": 4,
+                },
+            },
+        )
+
+    # Pre-authenticated client (BasicAuth + default Authorization header)
+    with httpx.Client(
+        auth=httpx.BasicAuth("alice", "super-secret"),
+        headers={"Authorization": "Basic stale-header"},
+        transport=httpx.MockTransport(handler),
+    ) as preauth_http:
+        for protocol in (
+            "openai_chat",
+            "openai_responses",
+            "anthropic_messages",
+            "google_gemini",
+        ):
+            seen.clear()
+            client = llm.build_chat_model(
+                "should-not-send",
+                "qwen3:32b",
+                provider="custom",
+                protocol=protocol,
+                base_url="http://127.0.0.1:11434/v1"
+                if protocol.startswith("openai_")
+                else "http://127.0.0.1:11434",
+                no_auth=True,
+                http_client=preauth_http,
+            )
+            res = client.invoke([HumanMessage(content="ping")])
+            assert res.text == "ok" or res.content == "ok"
+            assert len(seen) == 1
+            _, headers = seen[0]
+            assert "authorization" not in headers
+            assert "x-api-key" not in headers
+            assert "x-goog-api-key" not in headers
+
+    # Positive control: authenticated requests continue to transmit their configured Bearer key
+    with httpx.Client(transport=httpx.MockTransport(handler)) as plain_http:
+        seen.clear()
+        authed = llm.build_chat_model(
+            "sk-valid-token",
+            "qwen3:32b",
+            provider="custom",
+            protocol="openai_chat",
+            base_url="https://relay.example/v1",
+            no_auth=False,
+            http_client=plain_http,
+        )
+        res = authed.invoke([HumanMessage(content="ping")])
+        assert res.content == "ok"
+        assert seen[0][1]["authorization"] == "Bearer sk-valid-token"

@@ -84,6 +84,7 @@ from .llm import (
     PROTOCOL_DEFAULTS,
     PROTOCOLS,
     PROVIDERS,
+    endpoint_scope,
     env_key_names,
     is_openai_model,
     key_slot,
@@ -203,16 +204,30 @@ class Workspace:
         no_auth=None,
     ):
         chosen_model = self.config["model"] if model is None else model
+        saved_provider = self.config.get("provider")
+        saved_protocol = self.config.get("protocol")
+        saved_url = self.config.get("base_url") or ""
         same_model = chosen_model == self.config["model"]
-        same_provider = provider is None or provider == self.config.get("provider")
-        same_protocol = protocol is None or protocol == self.config.get("protocol")
-        if provider is None and same_model and same_protocol:
-            provider = self.config.get("provider")
-        if protocol is None and same_model and same_provider:
-            protocol = self.config.get("protocol")
+        clean_url = (base_url or "").strip() if base_url is not None else None
+        same_url = clean_url is None or (
+            bool(clean_url) and endpoint_scope(clean_url) == endpoint_scope(saved_url)
+        )
+        same_protocol = protocol is None or protocol == saved_protocol
+        if provider is None and same_model and same_url:
+            if saved_provider == "custom" or same_protocol:
+                provider = saved_provider
+        same_provider = provider is None or provider == saved_provider
+        if protocol is None and same_model and same_provider and same_url:
+            protocol = saved_protocol
         if base_url is None and same_model and same_provider and same_protocol:
-            base_url = self.config.get("base_url")
-        if no_auth is None and same_model and same_provider and same_protocol:
+            base_url = saved_url or None
+        if (
+            no_auth is None
+            and same_model
+            and same_provider
+            and same_url
+            and (same_protocol or (saved_provider == "custom" and clean_url is not None))
+        ):
             no_auth = self.config.get("no_auth")
         return resolve_endpoint(
             chosen_model,

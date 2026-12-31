@@ -19,11 +19,20 @@ export function inferInitialProvider(value: string): Provider {
   return 'custom'
 }
 
-export function hostOf(url: string) {
+export function endpointScope(url: string) {
+  const raw = url.trim()
   try {
-    return new URL(url.trim()).host.toLowerCase()
+    const parsed = new URL(raw)
+    const scheme = parsed.protocol.replace(/:$/, '').toLowerCase()
+    const hostname = parsed.hostname.toLowerCase()
+    const port =
+      parsed.port || (scheme === 'https' ? '443' : scheme === 'http' ? '80' : '')
+    const host = hostname.includes(':') && !hostname.startsWith('[') ? `[${hostname}]` : hostname
+    const origin = port ? `${scheme}://${host}:${port}` : `${scheme}://${host}`
+    const path = parsed.pathname.replace(/\/+$/, '')
+    return `${origin}${path}`
   } catch {
-    return url.trim().toLowerCase()
+    return raw.toLowerCase().replace(/\/+$/, '')
   }
 }
 
@@ -109,12 +118,12 @@ export function useModelSettings(settings: Settings, apiClient: Pick<typeof api,
       : presetInfo.value[providerId.value].base_url,
   )
   const effectiveUrl = computed(() => (baseUrl.value.trim() || urlPlaceholder.value).replace(/\/+$/, ''))
-  const keySlot = computed(() => `${providerId.value}|${hostOf(effectiveUrl.value)}`)
+  const keySlot = computed(() => `${providerId.value}|${endpointScope(effectiveUrl.value)}`)
   const savedSlot = computed(() => {
     const p = settings.provider || inferInitialProvider(settings.model)
     const pr = settings.protocol || (p === 'custom' ? 'openai_chat' : presetInfo.value[p].protocol)
     const url = settings.base_url || (p === 'custom' ? protocolDefaults.value[pr] : presetInfo.value[p].base_url)
-    return `${p}|${hostOf(url)}`
+    return `${p}|${endpointScope(url)}`
   })
   const knownKey = computed(
     () => Boolean(noAuth.value && providerId.value === 'custom') || (settings.connected && keySlot.value === savedSlot.value),
