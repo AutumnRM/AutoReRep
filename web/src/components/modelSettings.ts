@@ -29,7 +29,7 @@ export function endpointScope(url: string) {
       parsed.port || (scheme === 'https' ? '443' : scheme === 'http' ? '80' : '')
     const host = hostname.includes(':') && !hostname.startsWith('[') ? `[${hostname}]` : hostname
     const origin = port ? `${scheme}://${host}:${port}` : `${scheme}://${host}`
-    const path = parsed.pathname.replace(/\/+$/, '')
+    const path = parsed.pathname.replace(/\/+/g, '/').replace(/\/+$/, '')
     return `${origin}${path}`
   } catch {
     return raw.toLowerCase().replace(/\/+$/, '')
@@ -258,6 +258,9 @@ export function useModelSettings(settings: Settings, apiClient: Pick<typeof api,
   watch(keySlot, () => {
     apiKey.value = ''
     issue.value = ''
+  })
+  watch(noAuth, (enabled) => {
+    if (enabled) apiKey.value = ''
   })
   watch([providerId, protocol, baseUrl, noAuth, model, apiKey, () => ui.primary], () => {
     checkSeq += 1

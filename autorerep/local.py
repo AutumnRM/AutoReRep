@@ -332,10 +332,34 @@ class Workspace:
                 base_url = None
                 no_auth = False
         else:
-            provider = config.get("provider")
+            saved_provider = self.config.get("provider")
             protocol = config.get("protocol")
             base_url = config.get("base_url")
             no_auth = config.get("no_auth")
+            if saved_provider in PRESETS:
+                preset = PRESETS[saved_provider]
+                clean_url = (changes.get("base_url") or "").strip().rstrip("/")
+                custom_url = bool(
+                    "base_url" in changes
+                    and clean_url
+                    and endpoint_scope(clean_url)
+                    != endpoint_scope(str(preset["base_url"]))
+                )
+                custom_protocol = bool(
+                    "protocol" in changes
+                    and changes["protocol"] in PROTOCOLS
+                    and changes["protocol"] != preset["protocol"]
+                )
+                if custom_url or custom_protocol or bool(changes.get("no_auth")):
+                    provider = "custom"
+                    if "protocol" not in changes:
+                        protocol = None
+                    if "base_url" not in changes:
+                        base_url = None
+                else:
+                    provider = saved_provider
+            else:
+                provider = saved_provider
         ep = resolve_endpoint(
             config["model"],
             provider=provider,
@@ -349,7 +373,7 @@ class Workspace:
         config["no_auth"] = ep.no_auth
         config["model"] = ep.model
         save_json(self.preferences, config)
-        if token is not None:
+        if token is not None and not ep.no_auth:
             self._overrides[key_slot(ep)] = token.strip()
         self.config = config
 

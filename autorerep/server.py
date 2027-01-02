@@ -53,8 +53,13 @@ class SavedModel(BaseModel):
         if not value:
             return ""
         parts = urlsplit(value)
-        if parts.scheme not in ("http", "https") or not parts.netloc:
-            raise ValueError("base_url must be a valid http(s) URL")
+        if (
+            parts.scheme not in ("http", "https")
+            or not parts.netloc
+            or parts.username
+            or parts.password
+        ):
+            raise ValueError("base_url must be a valid http(s) URL without embedded credentials")
         return value.rstrip("/")
 
 
@@ -76,8 +81,13 @@ class Settings(BaseModel):
         if value is None or value == "":
             return value
         parts = urlsplit(value)
-        if parts.scheme not in ("http", "https") or not parts.netloc:
-            raise ValueError("base_url must be a valid http(s) URL")
+        if (
+            parts.scheme not in ("http", "https")
+            or not parts.netloc
+            or parts.username
+            or parts.password
+        ):
+            raise ValueError("base_url must be a valid http(s) URL without embedded credentials")
         return value.rstrip("/")
 
 

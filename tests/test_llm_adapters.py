@@ -1489,7 +1489,7 @@ def test_no_auth_disables_preauthenticated_httpx_client_auth_with_positive_contr
 
     def handler(req):
         headers = {k.lower(): v for k, v in req.headers.items()}
-        seen.append((req.url.path, headers))
+        seen.append((str(req.url), headers))
         if req.url.path.endswith("/chat/completions"):
             return httpx.Response(
                 200,
@@ -1556,14 +1556,18 @@ def test_no_auth_disables_preauthenticated_httpx_client_auth_with_positive_contr
             },
         )
 
-    # Pre-authenticated client (BasicAuth + default Authorization and vendor key headers)
+    # Pre-authenticated client (BasicAuth + default auth headers, cookie, and query params)
     with httpx.Client(
         auth=httpx.BasicAuth("alice", "super-secret"),
         headers={
             "Authorization": "Basic stale-header",
             "x-api-key": "stale-anthropic-key",
             "x-goog-api-key": "stale-gemini-key",
+            "api-key": "stale-azure-key",
+            "Cookie": "sid=stale",
         },
+        cookies={"jar_cookie": "secret"},
+        params={"key": "stale-query-key"},
         transport=httpx.MockTransport(handler),
     ) as preauth_http:
         for protocol in (
@@ -1587,15 +1591,22 @@ def test_no_auth_disables_preauthenticated_httpx_client_auth_with_positive_contr
             res = client.invoke([HumanMessage(content="ping")])
             assert res.text == "ok" or res.content == "ok"
             assert len(seen) == 1
-            _, headers = seen[0]
+            req_url, headers = seen[0]
             assert "authorization" not in headers
             assert "x-api-key" not in headers
             assert "x-goog-api-key" not in headers
+            assert "api-key" not in headers
+            assert "cookie" not in headers
+            assert "key=" not in req_url
 
         # Shared client defaults must remain intact after no_auth requests
         assert preauth_http.headers["authorization"] == "Basic stale-header"
         assert preauth_http.headers["x-api-key"] == "stale-anthropic-key"
         assert preauth_http.headers["x-goog-api-key"] == "stale-gemini-key"
+        assert preauth_http.headers["api-key"] == "stale-azure-key"
+        assert preauth_http.headers["cookie"] == "sid=stale"
+        assert preauth_http.params["key"] == "stale-query-key"
+        assert preauth_http.cookies.get("jar_cookie") == "secret"
 
         # Authenticated call through the same shared client still forwards preset headers
         seen.clear()
@@ -1616,6 +1627,8 @@ def test_no_auth_disables_preauthenticated_httpx_client_auth_with_positive_contr
         assert seen[0][1]["authorization"] == expected_basic
         assert seen[0][1]["x-api-key"] == "stale-anthropic-key"
         assert seen[0][1]["x-goog-api-key"] == "stale-gemini-key"
+        assert seen[0][1]["api-key"] == "stale-azure-key"
+        assert "key=stale-query-key" in seen[0][0]
 
     # Positive control: authenticated requests continue to transmit their configured Bearer key
     with httpx.Client(transport=httpx.MockTransport(handler)) as plain_http:
@@ -1632,3 +1645,133 @@ def test_no_auth_disables_preauthenticated_httpx_client_auth_with_positive_contr
         res = authed.invoke([HumanMessage(content="ping")])
         assert res.content == "ok"
         assert seen[0][1]["authorization"] == "Bearer sk-valid-token"
+
+
+def test_settings_update_omitting_provider_url_userinfo_and_redirect_guard(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("AUTOREREP_KB", "")
+    monkeypatch.delenv("AUTOREREP_API_KEY", raising=False)
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+
+    ws = Workspace(tmp_path)
+    with TestClient(create_app(ws)) as c:
+        # 1. PUT /api/settings omitting provider with custom base_url/protocol on a deepseek workspace
+        res = c.put(
+            "/api/settings",
+            json={
+                "base_url": "https://custom-proxy.example/v1",
+                "protocol": "openai_responses",
+                "model": "gpt-6.3-astra",
+                "api_key": "KEY_CUSTOM",
+            },
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["provider"] == "custom"
+        assert body["protocol"] == "openai_responses"
+        assert body["base_url"] == "https://custom-proxy.example/v1"
+        assert ws._overrides.get("custom|https://custom-proxy.example:443/v1") == "KEY_CUSTOM"
+        assert "deepseek|https://api.deepseek.com:443" not in ws._overrides
+
+        # 2. PUT /api/settings with no_auth=True and api_key does not persist api_key in _overrides
+        ws._overrides.clear()
+        no_auth_res = c.put(
+            "/api/settings",
+            json={
+                "provider": "custom",
+                "protocol": "openai_chat",
+                "base_url": "http://127.0.0.1:11434/v1",
+                "no_auth": True,
+                "model": "qwen3:32b",
+                "api_key": "stray",
+            },
+        )
+        assert no_auth_res.status_code == 200
+        assert ws._overrides == {}
+
+        # 3. PUT /api/settings rejects embedded URL credentials in base_url and saved_models
+        bad_url = c.put(
+            "/api/settings",
+            json={
+                "provider": "custom",
+                "protocol": "openai_chat",
+                "base_url": "https://user:secret@relay.example/v1",
+                "model": "qwen3:32b",
+            },
+        )
+        assert bad_url.status_code == 422
+
+        bad_saved = c.put(
+            "/api/settings",
+            json={
+                "saved_models": [
+                    {
+                        "provider": "custom",
+                        "protocol": "openai_chat",
+                        "base_url": "https://user:secret@relay.example/v1",
+                        "model": "qwen3:32b",
+                    }
+                ]
+            },
+        )
+        assert bad_saved.status_code == 422
+
+    # 4. advisor.list_models strips vendor headers on cross-origin redirects, keeps on same-origin
+    real_client = httpx.Client
+    monkeypatch.setattr(advisor, "urlopen", advisor._DEFAULT_URLOPEN)
+    redirect_seen = []
+
+    def make_redirect_handler(target_url):
+        def redirect_handler(req):
+            redirect_seen.append((str(req.url), {k.lower(): v for k, v in req.headers.items()}))
+            if str(req.url) == "https://origin.example/v1/models":
+                return httpx.Response(302, headers={"Location": target_url})
+            return httpx.Response(200, json={"data": [{"id": "claude-ok"}]})
+
+        return redirect_handler
+
+    # Same-origin redirect keeps x-api-key
+    monkeypatch.setattr(
+        advisor.httpx,
+        "Client",
+        lambda **kw: real_client(
+            transport=httpx.MockTransport(
+                make_redirect_handler("https://origin.example/v1/models-v2")
+            ),
+            **kw,
+        ),
+    )
+    same_res = advisor.list_models(
+        "ant-key",
+        provider="custom",
+        protocol="anthropic_messages",
+        base_url="https://origin.example",
+    )
+    assert same_res["ok"] and same_res["models"] == ["claude-ok"]
+    assert redirect_seen[0][1]["x-api-key"] == "ant-key"
+    assert redirect_seen[1][1]["x-api-key"] == "ant-key"
+
+    # Cross-origin redirect strips x-api-key and authorization
+    redirect_seen.clear()
+    monkeypatch.setattr(
+        advisor.httpx,
+        "Client",
+        lambda **kw: real_client(
+            transport=httpx.MockTransport(
+                make_redirect_handler("https://other.example/v1/models")
+            ),
+            **kw,
+        ),
+    )
+    cross_res = advisor.list_models(
+        "ant-key",
+        provider="custom",
+        protocol="anthropic_messages",
+        base_url="https://origin.example",
+    )
+    assert cross_res["ok"] and cross_res["models"] == ["claude-ok"]
+    assert redirect_seen[0][1]["x-api-key"] == "ant-key"
+    assert "x-api-key" not in redirect_seen[1][1]
+    assert "authorization" not in redirect_seen[1][1]

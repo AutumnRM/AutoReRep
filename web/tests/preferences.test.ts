@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { nextTick } from 'vue'
 import type { Settings } from '../src/api'
-import { useModelSettings } from '../src/components/modelSettings'
+import { endpointScope, useModelSettings } from '../src/components/modelSettings'
 
 function baseSettings(overrides: Partial<Settings> = {}): Settings {
   return {
@@ -231,6 +231,16 @@ describe('Model settings state', () => {
     state.apiKey.value = 'sk-8443'
     await nextTick()
     state.baseUrl.value = 'https://relay.example:9443/proj-a/v1'
+    await nextTick()
+    expect(state.apiKey.value).toBe('')
+
+    // Consecutive slashes collapse consistently with Python endpoint_scope
+    expect(endpointScope('https://relay.example/a//b/v1/')).toBe('https://relay.example:443/a/b/v1')
+
+    // Enabling noAuth clears any typed apiKey
+    state.apiKey.value = 'sk-temp'
+    await nextTick()
+    state.noAuth.value = true
     await nextTick()
     expect(state.apiKey.value).toBe('')
   })

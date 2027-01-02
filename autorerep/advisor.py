@@ -19,9 +19,12 @@ from .llm import (
     GEMINI_BASE_URL,
     NO_AUTH_SENTINEL,
     OPENAI_BASE_URL,
+    _NOOP_AUTH,
     _anthropic_url,
     _gemini_root,
+    _strip_auth_header,
     build_chat_model,
+    endpoint_scope,
     normalize_ai_message,
     resolve_endpoint,
 )
@@ -42,11 +45,25 @@ ANTHROPIC = ANTHROPIC_BASE_URL
 GEMINI = GEMINI_BASE_URL
 
 
-def _get_json(url, headers):
+def _get_json(url, headers, *, no_auth=False):
     if urlopen is _DEFAULT_URLOPEN:
-        res = httpx.get(url, headers=headers, timeout=10.0, follow_redirects=True)
-        res.raise_for_status()
-        return res.json()
+        origin = endpoint_scope(url).split("/", 3)[:3]
+
+        def _guard_redirect(req: httpx.Request) -> None:
+            if no_auth or endpoint_scope(str(req.url)).split("/", 3)[:3] != origin:
+                _strip_auth_header(req)
+
+        client_kwargs = {
+            "timeout": 10.0,
+            "follow_redirects": True,
+            "event_hooks": {"request": [_guard_redirect]},
+        }
+        if no_auth:
+            client_kwargs["auth"] = _NOOP_AUTH
+        with httpx.Client(**client_kwargs) as client:
+            res = client.get(url, headers=headers)
+            res.raise_for_status()
+            return res.json()
     req = Request(url, headers=headers)
     with urlopen(req, timeout=10) as res:
         return json.load(res)
@@ -86,7 +103,7 @@ def list_models(
             seen_cursors = set()
             for _ in range(_MAX_MODEL_PAGES):
                 url = _append_query(base, {"after_id": after_id} if after_id else None)
-                data = _get_json(url, headers)
+                data = _get_json(url, headers, no_auth=endpoint.no_auth)
                 page = [
                     x["id"]
                     for x in data.get("data", [])
@@ -107,7 +124,7 @@ def list_models(
                 url = _append_query(
                     base, {"pageToken": page_token} if page_token else None
                 )
-                data = _get_json(url, headers)
+                data = _get_json(url, headers, no_auth=endpoint.no_auth)
                 page = [
                     x["name"].removeprefix("models/")
                     for x in data.get("models", [])
@@ -121,7 +138,7 @@ def list_models(
                 page_token = next_token
         else:
             headers = {"Authorization": "Bearer " + effective_key} if effective_key else {}
-            data = _get_json(endpoint.base_url + "/models", headers)
+            data = _get_json(endpoint.base_url + "/models", headers, no_auth=endpoint.no_auth)
             raw = [
                 x["id"]
                 for x in data["data"]

@@ -61,7 +61,7 @@ async function save(){
       saved_models:savedModels.value,
       kb_path:kb.value.trim(),
       mode:mode.value,
-      ...(apiKey.value.trim()?{api_key:apiKey.value.trim()}:{})})
+      ...(!(providerId.value==='custom'&&noAuth.value)&&apiKey.value.trim()?{api_key:apiKey.value.trim()}:{})})
    savedDirty.value=false
    message.success(t('已保存本地设置','Settings saved','Paramètres enregistrés')); emit('saved')
  } catch(e) {issue.value=errorText(e)}

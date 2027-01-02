@@ -699,7 +699,7 @@ def _format_gemini_messages(
 
 
 _NOOP_AUTH = httpx.Auth()
-_AUTH_HEADERS = ("authorization", "x-api-key", "x-goog-api-key")
+_AUTH_HEADERS = ("authorization", "x-api-key", "x-goog-api-key", "api-key")
 
 
 def _strip_auth_header(request: httpx.Request) -> None:
@@ -719,8 +719,12 @@ def _post_with_retry(
 ) -> dict[str, Any]:
     def send_once(client: httpx.Client) -> dict[str, Any]:
         if no_auth:
-            req = client.build_request(
-                "POST", url, json=payload, headers=headers, timeout=timeout
+            req = httpx.Request(
+                "POST",
+                url,
+                json=payload,
+                headers=headers,
+                extensions={"timeout": httpx.Timeout(timeout).as_dict()},
             )
             _strip_auth_header(req)
             res = client.send(req, auth=_NOOP_AUTH)
@@ -1102,6 +1106,9 @@ def _openai_http_kwargs(
     http_client: httpx.Client | None,
 ) -> dict[str, Any]:
     kwargs: dict[str, Any] = {}
+    if "http_socket_options" in ChatOpenAI.model_fields:
+        # Preserve httpx's native environment and OS system proxy auto-detection.
+        kwargs["http_socket_options"] = ()
     if no_auth:
         if http_client is not None:
             kwargs["http_client"] = httpx.Client(
@@ -1117,9 +1124,6 @@ def _openai_http_kwargs(
             )
     elif http_client is not None:
         kwargs["http_client"] = http_client
-    elif "http_socket_options" in ChatOpenAI.model_fields:
-        # Preserve httpx's native environment and OS system proxy auto-detection.
-        kwargs["http_socket_options"] = ()
     return kwargs
 
 
