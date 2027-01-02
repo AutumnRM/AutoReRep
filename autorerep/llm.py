@@ -699,6 +699,12 @@ def _format_gemini_messages(
 
 
 _NOOP_AUTH = httpx.Auth()
+_AUTH_HEADERS = ("authorization", "x-api-key", "x-goog-api-key")
+
+
+def _strip_auth_header(request: httpx.Request) -> None:
+    for header in _AUTH_HEADERS:
+        request.headers.pop(header, None)
 
 
 def _post_with_retry(
@@ -716,7 +722,7 @@ def _post_with_retry(
             req = client.build_request(
                 "POST", url, json=payload, headers=headers, timeout=timeout
             )
-            req.headers.pop("authorization", None)
+            _strip_auth_header(req)
             res = client.send(req, auth=_NOOP_AUTH)
         else:
             res = client.post(url, json=payload, headers=headers, timeout=timeout)
@@ -1078,10 +1084,6 @@ class GoogleGeminiChatModel(BaseChatModel):
         return ChatResult(generations=[ChatGeneration(message=ai_msg)])
 
 
-def _strip_auth_header(request: httpx.Request) -> None:
-    request.headers.pop("authorization", None)
-
-
 class _NoAuthForwardTransport(httpx.BaseTransport):
     """Forward requests through a caller-supplied httpx.Client without sending auth."""
 
@@ -1089,7 +1091,7 @@ class _NoAuthForwardTransport(httpx.BaseTransport):
         self._client = client
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
-        request.headers.pop("authorization", None)
+        _strip_auth_header(request)
         return self._client.send(request, auth=_NOOP_AUTH)
 
 

@@ -1556,10 +1556,14 @@ def test_no_auth_disables_preauthenticated_httpx_client_auth_with_positive_contr
             },
         )
 
-    # Pre-authenticated client (BasicAuth + default Authorization header)
+    # Pre-authenticated client (BasicAuth + default Authorization and vendor key headers)
     with httpx.Client(
         auth=httpx.BasicAuth("alice", "super-secret"),
-        headers={"Authorization": "Basic stale-header"},
+        headers={
+            "Authorization": "Basic stale-header",
+            "x-api-key": "stale-anthropic-key",
+            "x-goog-api-key": "stale-gemini-key",
+        },
         transport=httpx.MockTransport(handler),
     ) as preauth_http:
         for protocol in (
@@ -1587,6 +1591,31 @@ def test_no_auth_disables_preauthenticated_httpx_client_auth_with_positive_contr
             assert "authorization" not in headers
             assert "x-api-key" not in headers
             assert "x-goog-api-key" not in headers
+
+        # Shared client defaults must remain intact after no_auth requests
+        assert preauth_http.headers["authorization"] == "Basic stale-header"
+        assert preauth_http.headers["x-api-key"] == "stale-anthropic-key"
+        assert preauth_http.headers["x-goog-api-key"] == "stale-gemini-key"
+
+        # Authenticated call through the same shared client still forwards preset headers
+        seen.clear()
+        shared_authed = llm.build_chat_model(
+            "",
+            "local-claude",
+            provider="custom",
+            protocol="anthropic_messages",
+            base_url="http://127.0.0.1:11434",
+            no_auth=False,
+            http_client=preauth_http,
+        )
+        res = shared_authed.invoke([HumanMessage(content="ping")])
+        assert res.content == "ok"
+        import base64
+
+        expected_basic = "Basic " + base64.b64encode(b"alice:super-secret").decode()
+        assert seen[0][1]["authorization"] == expected_basic
+        assert seen[0][1]["x-api-key"] == "stale-anthropic-key"
+        assert seen[0][1]["x-goog-api-key"] == "stale-gemini-key"
 
     # Positive control: authenticated requests continue to transmit their configured Bearer key
     with httpx.Client(transport=httpx.MockTransport(handler)) as plain_http:
